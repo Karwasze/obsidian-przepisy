@@ -11,6 +11,6 @@ service:
 # Publish the app on host port 4321, so http://<host>:4321 works too.
 hostPort: 4321
 
-# storageclass created by the microk8s `hostpath-storage` addon.
+# The folder on the host that holds products.db.
 persistence:
-  storageClass: microk8s-hostpath
+  hostPath: /data/config/przepisy/database

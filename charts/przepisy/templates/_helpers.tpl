@@ -17,6 +17,18 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- end -}}
 
+{{/* Where the database is: a folder on the node, or the claim. */}}
+{{- define "przepisy.dataVolume" -}}
+{{- if .Values.persistence.hostPath -}}
+hostPath:
+  path: {{ .Values.persistence.hostPath }}
+  type: DirectoryOrCreate
+{{- else -}}
+persistentVolumeClaim:
+  claimName: {{ include "przepisy.fullname" . }}-data
+{{- end -}}
+{{- end -}}
+
 {{- define "przepisy.selectorLabels" -}}
 app.kubernetes.io/name: {{ include "przepisy.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}

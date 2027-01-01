@@ -26,6 +26,9 @@ service:
 # SQLite database lives at /database/products.db inside the container.
 # A PersistentVolumeClaim keeps it across pod restarts / redeploys.
 persistence:
+  # A folder on the node that holds products.db. Used instead of a claim when
+  # set, and then storageClass, accessMode and size don't apply.
+  hostPath: ""
   storageClass: standard
   accessMode: ReadWriteOnce
   size: 1Gi

@@ -1,3 +1,7 @@
+{{- if .Values.persistence.hostPath }}
+The database is {{ .Values.persistence.hostPath }}/products.db on the node.
+The pod waits until that file exists.
+{{- else }}
 On a first install the pod waits for a database. Copy yours in from the repo folder:
 
   sqlite3 products.db ".backup upload.db"
@@ -5,6 +9,7 @@ On a first install the pod waits for a database. Copy yours in from the repo fol
     cd {{ .Values.persistence.mountPath }} && rm -f upload.db* && cat > upload.db &&
     [ "$(sqlite3 upload.db "PRAGMA integrity_check")" = ok ] &&
     mv upload.db products.db && rm -f upload.db*' < upload.db
+{{- end }}
 
 The viewer has no login: anyone who can reach it can read and change the recipes.
 It answers to IP addresses and to: {{ join ", " .Values.allowedHosts }}

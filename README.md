@@ -43,7 +43,7 @@ helm upgrade --install przepisy charts/przepisy -f charts/przepisy/values-microk
 helm upgrade --install przepisy charts/przepisy                                           # minikube
 ```
 
-On the first install the pod waits for a database, and Helm prints the command that copies yours in. After that the one in the cluster is separate from your local `products.db`. It is kept when the release is uninstalled, and backed up daily to `/data/przepisy-backups` on the node.
+On microk8s the database is `/data/config/przepisy/database/products.db` on the node, set by `persistence.hostPath`. Without that setting it is in a claim, and Helm prints the command that copies yours in. The pod waits until there is one. After that the one in the cluster is separate from your local `products.db`. It is kept when the release is uninstalled, and backed up daily to `/data/przepisy-backups` on the node.
 
 The viewer still has no login, so anyone who can reach it can change the recipes. Names other than `przepisy` go in `allowedHosts`.
 

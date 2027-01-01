@@ -59,8 +59,7 @@ spec:
                   mountPath: /backups
           volumes:
             - name: data
-              persistentVolumeClaim:
-                claimName: {{ include "przepisy.fullname" . }}-data
+              {{- include "przepisy.dataVolume" . | nindent 14 }}
             - name: backups
               hostPath:
                 path: {{ .Values.backup.hostPath }}

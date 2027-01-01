@@ -90,5 +90,4 @@ spec:
           {{- end }}
       volumes:
         - name: data
-          persistentVolumeClaim:
-            claimName: {{ include "przepisy.fullname" . }}-data
+          {{- include "przepisy.dataVolume" . | nindent 10 }}
