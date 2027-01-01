@@ -1,0 +1,54 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/karwasze/obsidian-przepisy
+  tag: 0.0.1
+  pullPolicy: IfNotPresent
+
+# Only needed while the image is private, e.g. [{ name: ghcr }]
+imagePullSecrets: []
+
+containerPort: 4321
+
+# Host names the viewer answers to, without a port. IP addresses always work.
+# Any other name gets a 403, which keeps websites from reaching the viewer
+# through DNS tricks.
+allowedHosts:
+  - przepisy
+
+service:
+  # LoadBalancer works with `minikube tunnel` to get a host-routable IP.
+  type: LoadBalancer
+  port: 4321
+  # nodePort only applies when type is NodePort (kept for easy fallback).
+  nodePort: 30432
+
+# SQLite database lives at /database/products.db inside the container.
+# A PersistentVolumeClaim keeps it across pod restarts / redeploys.
+persistence:
+  storageClass: standard
+  accessMode: ReadWriteOnce
+  size: 1Gi
+  mountPath: /database
+
+env:
+  - name: TZ
+    value: "Europe/Warsaw"
+
+resources:
+  requests:
+    cpu: 25m
+    memory: 32Mi
+  limits:
+    cpu: 250m
+    memory: 128Mi
+
+# Daily SQLite backup to a directory on the node (hostPath). Uses the app
+# image, which ships the sqlite3 CLI. Backups older than retentionDays are
+# deleted on each run.
+backup:
+  enabled: true
+  schedule: "15 3 * * *"
+  timeZone: "Europe/Warsaw"
+  hostPath: /data/przepisy-backups
+  retentionDays: 30

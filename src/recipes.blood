@@ -1,0 +1,321 @@
+/// Recipes in the database. An ingredient points at a product, so its calories follow the product
+/// list. One that is not a product, such as a sauce made in the same recipe, carries its own.
+namespace vault
+
+/// The vault folder the recipes come from. The viewer lists the database in its place.
+const RECIPES_DIR: str = "Przepisy/"
+const MAX_AMOUNT: f64 = 100000.0
+
+/// How much of an ingredient goes into one variant.
+@derive(std.Json, Eq, Show)
+pub struct Amount {
+    pub grams: Option<f64>
+    /// The amount in other words, such as `2 sztuki`.
+    pub measure: str
+    /// Calories given by hand. They win over the ones calculated from the product.
+    pub kcal: Option<i64>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Ingredient {
+    /// The product's name, or any text when `product` is 0.
+    pub name: str
+    pub product: i64
+    /// The product's calories per 100 g, or `.None` when negligible or not a product.
+    pub per100: Option<i64>
+    /// One for each variant. `.None` leaves the ingredient out of that variant.
+    pub amounts: Vec<Option<Amount>>
+}
+
+/// One table of ingredients: the dish itself, or something made for it.
+@derive(std.Json, Eq, Show)
+pub struct Part {
+    pub title: str
+    pub portions: i64
+    pub variants: Vec<str>
+    pub rows: Vec<Ingredient>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Purchase {
+    pub name: str
+    pub amount: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Recipe {
+    pub id: i64
+    pub name: str
+    pub category: str
+    /// Markdown, where wikilinks work as in any note.
+    pub notes: str
+    pub shopping_title: str
+    pub shopping: Vec<Purchase>
+    pub parts: Vec<Part>
+}
+
+/// The calories of `a`, or `.None` when nothing says how many it has.
+pub fn Ingredient.kcal_of(row: Ingredient, a: Amount) -> Option<i64> {
+    if a.kcal is .Some(own) { return .Some(own) }
+    if row.product == 0 { return .None }
+    let .Some(per100) = row.per100 else { return .Some(0) }
+    let .Some(grams) = a.grams else { return .None }
+    .Some((per100.to_f64() * grams / 100.0).round().to_i64())
+}
+
+/// The sum of one variant over all portions.
+pub fn Part.total(p: Part, variant: u64) -> i64 {
+    let sum: i64 = 0
+    for row in p.rows {
+        if variant < row.amounts.len() && row.amounts[variant] is .Some(a) { sum += row.kcal_of(a) ?? 0 }
+    }
+    sum
+}
+
+pub fn per_portion(total: i64, portions: i64) -> i64 {
+    (total.to_f64() / portions.to_f64()).round().to_i64()
+}
+
+pub fn create_recipe_tables() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"CREATE TABLE recipes(id INTEGER PRIMARY KEY, category TEXT NOT NULL, name TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '', shopping_title TEXT NOT NULL DEFAULT '', UNIQUE (category, name))".exec()?
+    let _ = sql"CREATE TABLE recipe_parts(id INTEGER PRIMARY KEY, recipe_id INTEGER NOT NULL REFERENCES recipes(id) ON DELETE CASCADE, position INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '', portions INTEGER NOT NULL DEFAULT 1 CHECK (portions > 0))".exec()?
+    let _ = sql"CREATE TABLE recipe_variants(part_id INTEGER NOT NULL REFERENCES recipe_parts(id) ON DELETE CASCADE, position INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (part_id, position))".exec()?
+    let _ = sql"CREATE TABLE recipe_ingredients(id INTEGER PRIMARY KEY, part_id INTEGER NOT NULL REFERENCES recipe_parts(id) ON DELETE CASCADE, position INTEGER NOT NULL, product_id INTEGER REFERENCES products(id), name TEXT NOT NULL DEFAULT '', CHECK ((product_id IS NULL) = (name <> '')))".exec()?
+    let _ = sql"CREATE TABLE recipe_amounts(ingredient_id INTEGER NOT NULL REFERENCES recipe_ingredients(id) ON DELETE CASCADE, variant INTEGER NOT NULL, grams REAL, measure TEXT NOT NULL DEFAULT '', kcal INTEGER, PRIMARY KEY (ingredient_id, variant))".exec()?
+    let _ = sql"CREATE TABLE recipe_shopping(recipe_id INTEGER NOT NULL REFERENCES recipes(id) ON DELETE CASCADE, position INTEGER NOT NULL, name TEXT NOT NULL, amount TEXT NOT NULL DEFAULT '', PRIMARY KEY (recipe_id, position))".exec()?
+    let _ = sql"CREATE INDEX recipe_parts_recipe ON recipe_parts(recipe_id)".exec()?
+    let _ = sql"CREATE INDEX recipe_ingredients_part ON recipe_ingredients(part_id)".exec()?
+    let _ = sql"CREATE INDEX recipe_ingredients_product ON recipe_ingredients(product_id)".exec()?
+}
+
+@derive(sql.Row)
+priv struct RecipeRow { id: i64, category: str, name: str, notes: str, shopping_title: str }
+
+@derive(sql.Row)
+priv struct PartRow { id: i64, title: str, portions: i64 }
+
+@derive(sql.Row)
+priv struct VariantRow { part_id: i64, name: str }
+
+@derive(sql.Row)
+priv struct IngredientRow { id: i64, part_id: i64, product_id: Option<i64>, name: str, per100: Option<i64> }
+
+@derive(sql.Row)
+priv struct AmountRow { ingredient_id: i64, variant: i64, grams: Option<f64>, measure: str, kcal: Option<i64> }
+
+@derive(sql.Row)
+priv struct PurchaseRow { name: str, amount: str }
+
+pub fn load_recipe(id: i64) -> Option<Recipe> needs { sql.Db } fails { sql.Error } {
+    let .Some(head) = sql"SELECT id, category, name, notes, shopping_title FROM recipes WHERE id = $id".query_opt<RecipeRow>()? else {
+        return .None
+    }
+    let part_rows = sql"SELECT id, title, portions FROM recipe_parts WHERE recipe_id = $id ORDER BY position".query_as<PartRow>()?
+    let variants = sql"SELECT v.part_id, v.name FROM recipe_variants v JOIN recipe_parts p ON p.id = v.part_id WHERE p.recipe_id = $id ORDER BY v.part_id, v.position".query_as<VariantRow>()?
+    let ingredients = sql"SELECT i.id, i.part_id, i.product_id, coalesce(d.name, i.name) AS name, d.kcal AS per100 FROM recipe_ingredients i JOIN recipe_parts p ON p.id = i.part_id LEFT JOIN products d ON d.id = i.product_id WHERE p.recipe_id = $id ORDER BY i.part_id, i.position".query_as<IngredientRow>()?
+    let amounts = sql"SELECT a.ingredient_id, a.variant, a.grams, a.measure, a.kcal FROM recipe_amounts a JOIN recipe_ingredients i ON i.id = a.ingredient_id JOIN recipe_parts p ON p.id = i.part_id WHERE p.recipe_id = $id".query_as<AmountRow>()?
+    let bought = sql"SELECT name, amount FROM recipe_shopping WHERE recipe_id = $id ORDER BY position".query_as<PurchaseRow>()?
+    let parts: Vec<Part> = []
+    for p in part_rows {
+        let names: Vec<str> = []
+        for v in variants {
+            if v.part_id == p.id { names.push(v.name.clone()) }
+        }
+        let rows: Vec<Ingredient> = []
+        for i in ingredients {
+            if i.part_id != p.id { continue }
+            let cells: Vec<Option<Amount>> = []
+            for v in 0..names.len() {
+                let cell: Option<Amount> = .None
+                for a in amounts {
+                    if a.ingredient_id == i.id && a.variant == v.to_i64() {
+                        cell = .Some(Amount { grams: a.grams, measure: a.measure.clone(), kcal: a.kcal })
+                    }
+                }
+                cells.push(cell)
+            }
+            rows.push(Ingredient { name: i.name.clone(), product: i.product_id ?? 0, per100: i.per100, amounts: cells })
+        }
+        parts.push(Part { title: p.title.clone(), portions: p.portions, variants: names, rows })
+    }
+    let shopping: Vec<Purchase> = []
+    for b in bought { shopping.push(Purchase { name: b.name.clone(), amount: b.amount.clone() }) }
+    .Some(Recipe {
+        id: head.id,
+        name: head.name.clone(),
+        category: head.category.clone(),
+        notes: head.notes.clone(),
+        shopping_title: head.shopping_title.clone(),
+        shopping,
+        parts,
+    })
+}
+
+@derive(sql.Row, Copy)
+priv struct NewId { id: i64 }
+
+/// Writes `r` with everything in it, replacing what its `id` holds. An `id` of 0 adds a recipe.
+/// Call it inside a transaction. Returns the id.
+pub fn store_recipe(r: Recipe) -> i64 needs { sql.Db } fails { sql.Error } {
+    let id = r.id
+    if id == 0 {
+        id = sql"INSERT INTO recipes(category, name, notes, shopping_title) VALUES(${r.category}, ${r.name}, ${r.notes}, ${r.shopping_title}) RETURNING id".returning_one<NewId>()?.id
+    } else {
+        let changed = sql"UPDATE recipes SET category = ${r.category}, name = ${r.name}, notes = ${r.notes}, shopping_title = ${r.shopping_title} WHERE id = $id".exec()?
+        if changed == 0 { fail sql.Error.NotFound }
+        let _ = sql"DELETE FROM recipe_parts WHERE recipe_id = $id".exec()?
+        let _ = sql"DELETE FROM recipe_shopping WHERE recipe_id = $id".exec()?
+    }
+    for n in 0..r.shopping.len() {
+        let s = r.shopping[n]
+        let _ = sql"INSERT INTO recipe_shopping(recipe_id, position, name, amount) VALUES($id, ${n.to_i64()}, ${s.name}, ${s.amount})".exec()?
+    }
+    for n in 0..r.parts.len() {
+        let p = r.parts[n]
+        let part = sql"INSERT INTO recipe_parts(recipe_id, position, title, portions) VALUES($id, ${n.to_i64()}, ${p.title}, ${p.portions}) RETURNING id".returning_one<NewId>()?.id
+        for v in 0..p.variants.len() {
+            let _ = sql"INSERT INTO recipe_variants(part_id, position, name) VALUES($part, ${v.to_i64()}, ${p.variants[v]})".exec()?
+        }
+        for m in 0..p.rows.len() {
+            let row = p.rows[m]
+            let link: Option<i64> = if row.product == 0 { .None } else { .Some(row.product) }
+            let text = if row.product == 0 { row.name.clone() } else { "" }
+            let ingredient = sql"INSERT INTO recipe_ingredients(part_id, position, product_id, name) VALUES($part, ${m.to_i64()}, $link, $text) RETURNING id".returning_one<NewId>()?.id
+            for v in 0..row.amounts.len() {
+                if row.amounts[v] is .Some(a) {
+                    let _ = sql"INSERT INTO recipe_amounts(ingredient_id, variant, grams, measure, kcal) VALUES($ingredient, ${v.to_i64()}, ${a.grams}, ${a.measure}, ${a.kcal})".exec()?
+                }
+            }
+        }
+    }
+    id
+}
+
+pub fn delete_recipe(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM recipes WHERE id = $id".exec()?
+}
+
+/// Checks a recipe sent by the editor and saves it. Ingredients named like a product are linked to
+/// it. Returns the id, or what is wrong.
+pub fn save_recipe(r: Recipe) -> Result<i64, str> needs { sql.Db } fails { sql.Error } {
+    let clean = match tidy(r, all_products()?) {
+        .Ok(c) => c,
+        .Err(problem) => return .Err(problem),
+    }
+    for other in all_recipes()? {
+        if other.id != clean.id && std.text.lower(other.path()) == std.text.lower(recipe_path(clean.category, clean.name)) {
+            return .Err("“${other.name}” is already in ${other.category}.")
+        }
+    }
+    if clean.id != 0 && load_recipe(clean.id)? is .None { return .Err("This recipe was deleted in the meantime.") }
+    let id = sql.tx_write({ mut tx =>
+        provide { sql.InTx(tx.id()) } { store_recipe(clean)? }
+    })?
+    .Ok(id)
+}
+
+priv fn tidy(r: Recipe, products: Vec<Product>) -> Result<Recipe, str> {
+    let name = compose(r.name.trim())
+    let category = compose(r.category.trim())
+    if name.is_empty() { return .Err("Enter a name.") }
+    if category.is_empty() { return .Err("Choose a category.") }
+    if name.contains("/") || category.contains("/") { return .Err("Names and categories can't contain “/”.") }
+    if name.starts_with(".") || category.starts_with(".") { return .Err("Names and categories can't start with a dot.") }
+    let parts: Vec<Part> = []
+    for p in r.parts {
+        if p.portions < 1 || p.portions > 1000 { return .Err("Portions must be a whole number from 1 to 1000.") }
+        if p.variants.len() == 0 || p.variants.len() > 10 { return .Err("A table needs 1 to 10 variants.") }
+        let rows: Vec<Ingredient> = []
+        for row in p.rows {
+            let label = compose(row.name.trim())
+            if label.is_empty() { continue }
+            if row.amounts.len() != p.variants.len() { return .Err("“$label” doesn't have one amount per variant.") }
+            let amounts: Vec<Option<Amount>> = []
+            for cell in row.amounts {
+                let .Some(a) = cell else {
+                    amounts.push(.None)
+                    continue
+                }
+                if a.grams is .Some(g) && !(g >= 0.0 && g <= MAX_AMOUNT) { return .Err("The grams of “$label” are out of range.") }
+                if a.kcal is .Some(k) && (k < 0 || k > 100000) { return .Err("The calories of “$label” are out of range.") }
+                amounts.push(.Some(Amount { grams: a.grams, measure: a.measure.trim(), kcal: a.kcal }))
+            }
+            let linked = Ingredient { name: label, product: 0, per100: .None, amounts }
+            if find_product(products, linked.name) is .Some(i) {
+                linked.name = products[i].name.clone()
+                linked.product = products[i].id
+                linked.per100 = products[i].kcal
+            }
+            rows.push(linked)
+        }
+        if rows.len() == 0 { continue }
+        let variants: Vec<str> = []
+        for v in p.variants { variants.push(v.trim()) }
+        parts.push(Part { title: p.title.trim(), portions: p.portions, variants, rows })
+    }
+    let shopping: Vec<Purchase> = []
+    for s in r.shopping {
+        if !s.name.trim().is_empty() { shopping.push(Purchase { name: s.name.trim(), amount: s.amount.trim() }) }
+    }
+    .Ok(Recipe { id: r.id, name, category, notes: r.notes.trim(), shopping_title: r.shopping_title.trim(), shopping, parts })
+}
+
+/// The product called `name`, in any case.
+pub fn find_product(products: Vec<Product>, name: str) -> Option<u64> {
+    let want = std.text.lower(name)
+    for i in 0..products.len() {
+        if std.text.lower(products[i].name) == want { return .Some(i) }
+    }
+    .None
+}
+
+@derive(sql.Row)
+pub struct RecipeName {
+    pub id: i64
+    pub category: str
+    pub name: str
+}
+
+pub fn RecipeName.path(r: RecipeName) -> str { recipe_path(r.category, r.name) }
+
+/// Where a recipe sits among the files of the vault. Keeping the old note's path keeps its links.
+pub fn recipe_path(category: str, name: str) -> str { "$RECIPES_DIR$category/$name.md" }
+
+pub fn all_recipes() -> Vec<RecipeName> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, category, name FROM recipes ORDER BY category, name".query_as<RecipeName>()?
+}
+
+/// The recipes that use a product, which therefore can't be deleted.
+pub fn recipes_using(product: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT DISTINCT r.id, r.category, r.name FROM recipes r JOIN recipe_parts p ON p.recipe_id = r.id JOIN recipe_ingredients i ON i.part_id = p.id WHERE i.product_id = $product ORDER BY r.name".query_as<RecipeName>()?
+    [r.name.clone() for r in rows]
+}
+
+/// Files of the vault and pages of the database in one list, in Polish alphabetical order. Files
+/// whose place the database took are left out.
+pub fn contents(root: str) -> Vec<Entry> needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error } {
+    let images = all_images()?
+    let found = scan(root)?.filter { e =>
+        !(e.is_note && e.path.starts_with(RECIPES_DIR)) && e.path != PRODUCTS_NOTE && !images.any({ i => i.path == e.path })
+    }
+    found.push(Entry { path: PRODUCTS_NOTE, disk: "", name: "Lista produktów", is_note: true })
+    for i in images {
+        found.push(Entry { path: i.path.clone(), disk: "", name: std.path.file_name(i.path) ?? i.path.clone(), is_note: false, image: i.id })
+    }
+    for r in all_recipes()? {
+        found.push(Entry { path: r.path(), disk: "", name: r.name.clone(), is_note: true, recipe: r.id })
+    }
+    sort_entries(mut found)
+    found
+}
+
+/// The recipe as lines of text, for search.
+pub fn recipe_text(r: Recipe) -> str {
+    let out = "${r.notes}\n"
+    for p in r.parts {
+        out.push("${p.title}\n")
+        for row in p.rows { out.push("${row.name}\n") }
+    }
+    for s in r.shopping { out.push("| ${s.name} | ${s.amount} |\n") }
+    out
+}

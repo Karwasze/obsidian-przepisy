@@ -1,0 +1,103 @@
+/// The HTML around a note: page shell, folder tree and search results.
+namespace vault
+
+/// Everything the browser may load. It allows no scripts, which [[page]] relaxes for its own.
+const POLICY: str = "default-src 'none'; style-src 'self'; img-src 'self' https:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+pub fn page(title: str, current: str, query: str, entries: Vec<Entry>, main: str) -> http.Response {
+    let t = html.escape_text(title)
+    let q = html.escape_attr(query)
+    let nav = tree(entries, current)
+    let doc = """
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$t</title>
+<link rel="stylesheet" href="/-/style.css">
+<script src="/-/script.js" defer></script>
+</head>
+<body>
+<aside>
+<form action="/-/search" role="search"><input type="search" name="q" value="$q" placeholder="Search notes" aria-label="Search notes"></form>
+<p class="add"><a href="/-/recipes/edit">Add a recipe</a></p>
+<nav aria-label="Files">
+$nav</nav>
+</aside>
+<main>
+$main
+</main>
+</body>
+</html>
+"""
+    // Only pages built here may run the viewer's script. Raw HTML in notes is always escaped.
+    http.Response.html(200, html.Html.raw_trusted(doc))
+        .with_header("Content-Security-Policy", "script-src 'self'; $POLICY")
+}
+
+/// Nested `<details>` for folders. Those that lead to `current` start open. Pictures of recipes are
+/// left out, since they show on the recipe.
+fn tree(all: Vec<Entry>, current: str) -> str {
+    let entries = all.filter { e => e.image == 0 }
+    let out: str = "<ul>\n"
+    tree_level(entries, "", current, mut out)
+    out.push("</ul>\n")
+    out
+}
+
+/// Writes what sits directly in `dir` (empty, or ending in `/`): folders first, then files.
+priv fn tree_level(entries: Vec<Entry>, dir: str, current: str, mut out: str) {
+    let last: str = ""
+    for e in entries {
+        if !e.path.starts_with(dir) { continue }
+        let rest = e.path[dir.len()..e.path.len()].clone()
+        let .Some(slash) = (try rest.find("/")).ok() else { continue }
+        let folder = rest[0..slash].clone()
+        if folder == last { continue }
+        let inner = "$dir$folder/"
+        let open = if current.starts_with(inner) { " open" } else { "" }
+        out.push("<li><details$open><summary>${html.escape_text(folder)}</summary><ul>\n")
+        tree_level(entries, inner, current, mut out)
+        out.push("</ul></details></li>\n")
+        last = folder
+    }
+    for e in entries {
+        if !e.path.starts_with(dir) || e.path[dir.len()..e.path.len()].contains("/") { continue }
+        let here = if e.path == current { " aria-current=\"page\"" } else { "" }
+        out.push("<li><a href=\"${url_of(e.path)}\"$here>${html.escape_text(e.name)}</a></li>\n")
+    }
+}
+
+/// The start page: every recipe, by category.
+pub fn start(entries: Vec<Entry>) -> str {
+    let out: str = "<h1>Przepisy</h1>\n<p class=\"where\"><a href=\"/-/recipes/edit\">Add a recipe</a> · <a href=\"/-/products\">Lista produktów</a></p>\n"
+    let last: str = ""
+    for e in entries {
+        if e.recipe == 0 { continue }
+        let category = e.path.split("/")[1].clone()
+        if category != last {
+            if !last.is_empty() { out.push("</ul>\n") }
+            out.push("<h2>${html.escape_text(category)}</h2>\n<ul>\n")
+            last = category
+        }
+        out.push("<li><a href=\"${url_of(e.path)}\">${html.escape_text(e.name)}</a></li>\n")
+    }
+    if last.is_empty() { out.push("<p>There are no recipes yet.</p>") } else { out.push("</ul>") }
+    out
+}
+
+pub fn results(entries: Vec<Entry>, query: str, hits: Vec<Hit>) -> str {
+    let q = html.escape_text(query)
+    let n = hits.len()
+    if n == 0 { return "<h1>Search</h1>\n<p class=\"where\">No notes match “$q”.</p>" }
+    let count = if n == 1 { "1 note matches" } else { "$n notes match" }
+    let out: str = "<h1>Search</h1>\n<p class=\"where\">$count “$q”</p>\n<ul class=\"hits\">\n"
+    for hit in hits {
+        let e = entries[hit.entry]
+        out.push("<li><a href=\"${url_of(e.path)}\">${html.escape_text(e.name)}</a>")
+        out.push("<p>${html.escape_text(hit.line)}</p></li>\n")
+    }
+    out.push("</ul>")
+    out
+}

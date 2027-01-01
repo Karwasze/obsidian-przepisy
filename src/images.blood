@@ -1,0 +1,63 @@
+/// Pictures used by recipes. They are in the database too, so recipes need no files.
+namespace vault
+
+pub struct Picture {
+    pub path: str
+    pub data: Vec<u8>
+}
+
+/// Creates the table and fills it with the vault's pictures that recipes show, both or neither.
+/// Does nothing once the table exists. Run it after the recipes are set up.
+pub fn set_up_images(root: str) -> Option<str> needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    if has_table("images")? { return .None }
+    let files = scan(root)?
+    let found: Vec<Picture> = []
+    for name in all_recipes()? {
+        let .Some(r) = load_recipe(name.id)? else { continue }
+        for target in embeds(r.notes) {
+            let .Some(i) = find_link(files, target) else { continue }
+            let path = files[i].path.clone()
+            if files[i].is_note || found.any({ p => p.path == path }) { continue }
+            found.push(Picture { path, data: std.sys.Fs.read(std.path.join(root, files[i].disk))? })
+        }
+    }
+    sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"CREATE TABLE images(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, data BLOB NOT NULL)")?
+        for p in found { let _ = tx.exec(sql"INSERT INTO images(path, data) VALUES(${p.path}, ${p.data})")? }
+    })?
+    .Some("Imported ${found.len()} pictures used by recipes")
+}
+
+/// The targets of `![[picture.png]]` and `![[picture.png|300]]` in a note.
+pub fn embeds(src: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let pieces = src.split("![[")
+    for piece in pieces.slice(1, pieces.len()) {
+        let .Some(end) = (try piece.find("]]")).ok() else { continue }
+        let inner = piece[0..end].clone()
+        found.push(inner.split("|")[0].trim())
+    }
+    found
+}
+
+@derive(sql.Row)
+pub struct ImageName {
+    pub id: i64
+    pub path: str
+}
+
+pub fn all_images() -> Vec<ImageName> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, path FROM images ORDER BY path".query_as<ImageName>()?
+}
+
+@derive(sql.Row)
+priv struct ImageData { data: Vec<u8> }
+
+pub fn image_data(id: i64) -> Option<Vec<u8>> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = sql"SELECT data FROM images WHERE id = $id".query_opt<ImageData>()? else { return .None }
+    .Some(row.data.clone())
+}
+
+pub fn has_table(name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = $name".scalar<i64>()? > 0
+}

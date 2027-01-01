@@ -1,0 +1,100 @@
+/// The page of one recipe, and the editor for it.
+namespace vault
+
+pub fn recipe_html(r: Recipe, entries: Vec<Entry>) -> str {
+    let out = "<h1>${html.escape_text(r.name)}</h1>\n<p class=\"where\">${html.escape_text(r.category)} · <a href=\"/-/recipes/edit?id=${r.id}\">Edit</a></p>\n"
+    if !r.notes.is_empty() { out.push(render_note(r.notes, entries)) }
+    let by_hand = false
+    for p in r.parts {
+        if !p.title.is_empty() {
+            out.push("<h2>${html.escape_text(p.title)}</h2>\n")
+        } else if r.parts.len() > 1 {
+            out.push("<h2>Dish</h2>\n")
+        }
+        out.push("<table class=\"recipe\">\n<thead><tr><th>Ingredient</th>")
+        for v in p.variants { out.push("<th>${html.escape_text(if v.is_empty() { "Amount" } else { v.clone() })}</th>") }
+        out.push("</tr></thead>\n<tbody>\n")
+        for row in p.rows {
+            out.push("<tr><td>${html.escape_text(row.name)}</td>")
+            for cell in row.amounts {
+                let .Some(a) = cell else {
+                    out.push("<td class=\"none\">–</td>")
+                    continue
+                }
+                out.push("<td>${html.escape_text(amount_text(a))}")
+                if row.kcal_of(a) is .Some(k) {
+                    let star = row.product != 0 && a.kcal is .Some(_) && a.grams is .Some(_)
+                    if star { by_hand = true }
+                    out.push("<small>$k kcal${if star { "*" } else { "" }}</small>")
+                }
+                out.push("</td>")
+            }
+            out.push("</tr>\n")
+        }
+        out.push("</tbody>\n<tfoot>\n")
+        if p.portions > 1 { push_totals("All ${p.portions} portions", p, 1, mut out) }
+        push_totals(if p.portions > 1 { "1 portion" } else { "Total" }, p, p.portions, mut out)
+        out.push("</tfoot>\n</table>\n")
+    }
+    if by_hand { out.push("<p class=\"where\">* Entered by hand, so it doesn't follow the product list.</p>\n") }
+    if r.shopping.len() > 0 {
+        out.push("<h2>${html.escape_text(if r.shopping_title.is_empty() { "Zakupy" } else { r.shopping_title.clone() })}</h2>\n<table>\n<tbody>\n")
+        for s in r.shopping { out.push("<tr><td>${html.escape_text(s.name)}</td><td>${html.escape_text(s.amount)}</td></tr>\n") }
+        out.push("</tbody>\n</table>\n")
+    }
+    out
+}
+
+priv fn push_totals(label: str, p: Part, portions: i64, mut out: str) {
+    out.push("<tr><th>$label</th>")
+    for v in 0..p.variants.len() { out.push("<td>${per_portion(p.total(v), portions)} kcal</td>") }
+    out.push("</tr>\n")
+}
+
+/// `62 g (1 sztuka)`, or whichever half is known.
+pub fn amount_text(a: Amount) -> str {
+    let .Some(g) = a.grams else { return a.measure.clone() }
+    let number = "$g"
+    if number.ends_with(".0") { number = number[0..number.len() - 2].clone() }
+    let grams = "${number.replace(".", ",")} g"
+    if a.measure.is_empty() { grams } else { "$grams (${a.measure})" }
+}
+
+/// The editor. The script builds its fields from the data attributes and sends the recipe back as
+/// JSON.
+pub fn recipe_editor(r: Recipe, problem: str) -> str needs { sql.Db } fails { sql.Error } {
+    let title = if r.id == 0 { "Add a recipe" } else { "Edit recipe" }
+    let alert = if problem.is_empty() { "" } else { "<p class=\"problem\" role=\"alert\">${html.escape_text(problem)}</p>" }
+    let cancel = if r.id == 0 { "/" } else { "/-/recipes/view?id=${r.id}" }
+    let categories = ""
+    let last = ""
+    for other in all_recipes()? {
+        if other.category != last { categories.push("<option value=\"${html.escape_attr(other.category)}\">") }
+        last = other.category.clone()
+    }
+    let out = """
+<h1>$title</h1>
+$alert
+<form id="recipe" class="edit wide" method="post" action="/-/recipes/save" data-recipe="${html.escape_attr(std.json.encode(r))}" data-products="${html.escape_attr(std.json.encode(all_products()?))}">
+<input type="hidden" name="data">
+<datalist id="categories">$categories</datalist>
+<noscript><p class="problem">The editor needs JavaScript.</p></noscript>
+<div id="fields"></div>
+<p><button>Save</button> <a href="$cancel">Cancel</a></p>
+</form>
+
+"""
+    if r.id != 0 {
+        out.push("""
+<details class="delete"><summary>Delete this recipe</summary>
+<form method="post" action="/-/recipes/delete"><input type="hidden" name="id" value="${r.id}"><button>Delete permanently</button></form>
+</details>
+""")
+    }
+    out
+}
+
+/// What the editor starts with for a new recipe.
+pub fn blank_recipe() -> Recipe {
+    Recipe { id: 0, name: "", category: "", notes: "", shopping_title: "Zakupy na dwa dni", shopping: [], parts: [Part { title: "", portions: 1, variants: [""], rows: [] }] }
+}

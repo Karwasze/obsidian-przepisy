@@ -1,0 +1,94 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "przepisy.fullname" . }}
+  labels:
+    {{- include "przepisy.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  # SQLite (RWO volume) — never run two writers at once.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "przepisy.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "przepisy.selectorLabels" . | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      # A new volume is empty, and the viewer doesn't start without a database.
+      # This waits for one to be copied in; see NOTES.txt.
+      initContainers:
+        - name: wait-for-database
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /bin/sh
+            - -c
+            - |
+              trap 'exit 1' TERM
+              until [ -s {{ .Values.persistence.mountPath }}/products.db ]; do
+                echo "Waiting for {{ .Values.persistence.mountPath }}/products.db"
+                sleep 5 & wait $!
+              done
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.persistence.mountPath }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      containers:
+        - name: przepisy
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.containerPort }}
+              {{- if .Values.hostPort }}
+              hostPort: {{ .Values.hostPort }}
+              {{- end }}
+          env:
+            - name: VAULT_DATABASE
+              value: {{ .Values.persistence.mountPath }}/products.db
+            - name: VAULT_HOSTS
+              value: {{ join "," .Values.allowedHosts | quote }}
+            {{- with .Values.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.persistence.mountPath }}
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+              httpHeaders:
+                # The viewer doesn't know the name of the pod.
+                - name: Host
+                  value: localhost
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+              httpHeaders:
+                # The viewer doesn't know the name of the pod.
+                - name: Host
+                  value: localhost
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "przepisy.fullname" . }}-data

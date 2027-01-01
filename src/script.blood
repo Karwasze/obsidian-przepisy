@@ -1,0 +1,66 @@
+namespace vault
+
+/// Adds sorting and filters to the product list. Without scripts the plain table still shows.
+const SCRIPT: str = """
+const collator = new Intl.Collator("pl", { numeric: true });
+const fold = s => s.toLowerCase().normalize("NFD").replace(/\\p{M}/gu, "").replace(/ł/g, "l");
+
+function enhance(table) {
+  const head = table.tHead.rows[0];
+  const body = table.tBodies[0];
+  const rows = [...body.rows].map(tr => ({
+    tr,
+    name: tr.cells[0].textContent,
+    key: fold(tr.cells[0].textContent),
+    kcal: Number(tr.dataset.kcal),
+  }));
+  const compare = [(a, b) => collator.compare(a.name, b.name), (a, b) => a.kcal - b.kcal];
+  let sorted = -1, direction = 1;
+
+  const tools = document.createElement("div");
+  tools.className = "tools";
+  tools.innerHTML = `<label>Product<input type="search" autocomplete="off"></label>
+<label>Max kcal per 100 g<input type="number" min="0" inputmode="numeric"></label>
+<p role="status"></p>`;
+  const [text, max] = tools.querySelectorAll("input");
+  const status = tools.querySelector("p");
+
+  function filter() {
+    const words = fold(text.value).split(/\\s+/).filter(Boolean);
+    const limit = max.value === "" ? Infinity : Number(max.value);
+    let shown = 0;
+    for (const r of rows) {
+      r.tr.hidden = r.kcal > limit || !words.every(w => r.key.includes(w));
+      if (!r.tr.hidden) shown++;
+    }
+    status.textContent = (shown === rows.length ? shown : shown + " of " + rows.length) + " products";
+  }
+
+  // Each click goes ascending, descending, then back to the order the products were added in.
+  function sort(i) {
+    if (sorted !== i) { sorted = i; direction = 1; }
+    else if (direction === 1) direction = -1;
+    else sorted = -1;
+    const order = sorted < 0 ? rows : [...rows].sort((a, b) => direction * compare[i](a, b));
+    body.append(...order.map(r => r.tr));
+    compare.forEach((_, j) => {
+      const th = head.cells[j];
+      if (j === sorted) th.setAttribute("aria-sort", direction === 1 ? "ascending" : "descending");
+      else th.removeAttribute("aria-sort");
+    });
+  }
+
+  compare.forEach((_, i) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = head.cells[i].textContent;
+    button.onclick = () => sort(i);
+    head.cells[i].replaceChildren(button);
+  });
+  text.oninput = max.oninput = filter;
+  table.before(tools);
+  filter();
+}
+
+document.querySelectorAll("table.products").forEach(enhance);
+"""

@@ -1,0 +1,261 @@
+/// A web viewer for recipes and products kept in SQLite, and for the other notes of an Obsidian vault
+/// if there is one. Notes are never written to, and are read on every request, so edits made in
+/// Obsidian show up on reload.
+namespace vault
+
+/// Relative to the directory the program is started from.
+const DEFAULT_ROOT: str = "Obsidian"
+const DATABASE: str = "products.db"
+const DEFAULT_PORT: u16 = 4321
+
+/// `hosts` are the names it answers to besides localhost. Unless it is `.None`, any IPv4 address is
+/// fine as well.
+pub layer Viewer(root: str, hosts: Option<Vec<str>>): http.App needs { std.sys.Fs, sql.Db } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", 0)?
+        b.add(http.Method.Post, "/-/products/save", 1)?
+        b.add(http.Method.Post, "/-/products/delete", 2)?
+        b.add(http.Method.Post, "/-/recipes/save", 3)?
+        b.add(http.Method.Post, "/-/recipes/delete", 4)?
+    }
+
+    /// Vault paths are arbitrary, so this reads the path itself instead of using the router.
+    fn handle(mut req: http.Request) -> http.Response {
+        let res = if !is_allowed(req.header("Host") ?? "", hosts) {
+            http.Response.text(403, "This viewer doesn't answer to this host name. Add it to VAULT_HOSTS.\n")
+        } else if !(req.method() is .Get | .Head | .Post) {
+            http.Response.wrong_method("GET, HEAD, POST")
+        } else if req.method() is .Post && !is_same_origin(req) {
+            http.Response.text(403, "Products and recipes can only be changed from the viewer's own pages.\n")
+        } else {
+            try {
+                let raw = std.bytes.to_str(req.path())?
+                let path: str = ""
+                std.url.decode_component(raw, mut path)?
+                let query = std.bytes.to_str(req.query())?
+                if req.method() is .Post {
+                    change(root, path, std.bytes.to_str(req.body_bytes())?)?
+                } else {
+                    respond(root, path, query)?
+                }
+            } catch {
+                std.Malformed { .. } => http.Response.text(400, "This address or file is not valid UTF-8.\n"),
+                std.sys.IoError { path, kind } => http.Response.text(500, "Could not read $path: $kind\n"),
+                e => http.Response.text(500, "The database failed: $e\n"),
+            }
+        }
+        // Vault files such as HTML or SVG are served as they are, but may not run scripts.
+        if res.header("Content-Security-Policy") is .None {
+            res = res.with_header("Content-Security-Policy", POLICY)
+        }
+        res.with_header("X-Content-Type-Options", "nosniff")
+            .with_header("Referrer-Policy", "same-origin")
+            .with_header("Cache-Control", "no-cache")
+    }
+}
+
+/// Refuses unknown host names, so a website can't reach the notes by pointing its own name here. An
+/// address can't be pointed elsewhere.
+priv fn is_allowed(host: str, hosts: Option<Vec<str>>) -> bool {
+    let name = std.text.lower(host.split(":")[0])
+    if name == "localhost" || name == "127.0.0.1" { return true }
+    let .Some(names) = hosts else { return false }
+    let numbers = name.split(".")
+    (numbers.len() == 4 && numbers.all({ n => (try std.num.parse_u64(n)).ok() is .Some(_) })) || names.any({ h => h == name })
+}
+
+/// The names in a list such as `przepisy, przepisy.example.com`.
+pub fn host_names(list: str) -> Vec<str> {
+    [std.text.lower(h.trim()) for h in list.split(",") if !h.trim().is_empty()]
+}
+
+/// Whether the browser says the request came from a page of this viewer, so that another website
+/// can't submit the forms.
+priv fn is_same_origin(req: http.Request) -> bool {
+    let host = req.header("Host") ?? ""
+    let origin = req.header("Origin") ?? ""
+    // A proxy in front may add TLS.
+    origin == "http://$host" || origin == "https://$host"
+}
+
+priv fn change(root: str, path: str, body: str) -> http.Response
+    needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error }
+{
+    let form = http.Form.parse(body)
+    if path == "/-/products/save" {
+        if save_product(form)? is .Some(problem) {
+            let again = page("Product", PRODUCTS_NOTE, "", contents(root)?, product_form(form, problem))
+            again.status = 422
+            return again
+        }
+    } else if path == "/-/products/delete" {
+        let used = recipes_using(form_id(form))?
+        if used.len() > 0 {
+            let .Some(p) = product(form_id(form))? else { return see_other("/-/products") }
+            let problem = "“${p.name}” is used in: ${std.text.join(used, ", ")}. Take it out of these recipes first."
+            let refused = page("Product", PRODUCTS_NOTE, "", contents(root)?, product_form(p.to_form(), problem))
+            refused.status = 409
+            return refused
+        }
+        delete_product(form_id(form))?
+    } else if path == "/-/recipes/save" {
+        let sent = try { std.json.decode<Recipe>(http.Form.get_cloned(form, "data") ?? "")? } catch {
+            std.json.Bad { .. } => return http.Response.text(400, "The recipe could not be read.\n"),
+        }
+        match save_recipe(sent)? {
+            .Ok(id) => return see_other("/-/recipes/view?id=$id"),
+            .Err(problem) => {
+                let again = page("Recipe", "", "", contents(root)?, recipe_editor(sent, problem)?)
+                again.status = 422
+                return again
+            },
+        }
+    } else if path == "/-/recipes/delete" {
+        delete_recipe(form_id(form))?
+        return see_other("/")
+    } else {
+        return http.Response.wrong_method("GET, HEAD")
+    }
+    see_other("/-/products")
+}
+
+priv fn see_other(url: str) -> http.Response { http.Response.empty(303).with_header("Location", url) }
+
+priv fn respond(root: str, path: str, query: str) -> http.Response
+    needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, std.Malformed, sql.Error }
+{
+    if path == "/-/style.css" {
+        return http.Response.text(200, STYLE.clone()).with_content_type("text/css; charset=utf-8")
+    }
+    if path == "/-/script.js" {
+        return http.Response.text(200, "$SCRIPT$EDITOR").with_content_type("text/javascript; charset=utf-8")
+    }
+    let entries = contents(root)?
+    if path == "/-/search" {
+        let q = std.url.query_param(query.replace("+", "%20"), "q") ?? ""
+        let hits = search(root, entries, q)?
+        return page("Search", "", q, entries, results(entries, q, hits))
+    }
+    if path == "/" { return page("Przepisy", "", "", entries, start(entries)) }
+    let wanted = path[1..path.len()].clone()
+    if path == "/-/products" || compose(wanted) == PRODUCTS_NOTE {
+        return page("Lista produktów", PRODUCTS_NOTE, "", entries, products_html(all_products()?))
+    }
+    if path == "/-/products/edit" {
+        let id = std.num.parse_i64(std.url.query_param(query, "id") ?? "") ?? 0
+        let form: Vec<(str, str)> = if product(id)? is .Some(p) { p.to_form() } else { [] }
+        return page("Product", PRODUCTS_NOTE, "", entries, product_form(form, ""))
+    }
+    if path == "/-/recipes/edit" || path == "/-/recipes/view" {
+        let id = std.num.parse_i64(std.url.query_param(query, "id") ?? "") ?? 0
+        let found = load_recipe(id)?
+        if path == "/-/recipes/edit" && id == 0 {
+            return page("Add a recipe", "", "", entries, recipe_editor(blank_recipe(), "")?)
+        }
+        if found is .Some(r) {
+            if path == "/-/recipes/view" { return see_other(url_of(recipe_path(r.category, r.name))) }
+            return page(r.name, recipe_path(r.category, r.name), "", entries, recipe_editor(r, "")?)
+        }
+        wanted = "-"
+    }
+    let .Some(i) = find_path(entries, wanted) else {
+        let missing = page("Not found", "", "", entries, "<h1>Not found</h1>\n<p>There is no file at this address.</p>")
+        missing.status = 404
+        return missing
+    }
+    let e = entries[i]
+    if e.recipe != 0 {
+        let .Some(r) = load_recipe(e.recipe)? else { return see_other("/") }
+        return page(e.name, e.path, "", entries, recipe_html(r, entries))
+    }
+    if e.image != 0 {
+        let .Some(data) = image_data(e.image)? else { return see_other("/") }
+        return http.Response.bytes(200, data).with_content_type(std.mime.from_path(e.path) ?? "application/octet-stream")
+    }
+    let disk = std.path.join(root, e.disk)
+    if !is_text(e) {
+        let kind = std.mime.from_path(e.path) ?? "application/octet-stream"
+        return http.Response.bytes(200, std.sys.Fs.read(disk)?).with_content_type(kind)
+    }
+    let text = std.sys.Fs.read_text(disk)?
+    let body = if e.is_note { render_note(text, entries) } else { "<pre class=\"plain\">${html.escape_text(text)}</pre>" }
+    let folder = std.path.parent(e.path) ?? ""
+    let heading = html.escape_text(e.name)
+    page(e.name, e.path, "", entries, "<h1>$heading</h1>\n<p class=\"where\">${html.escape_text(folder)}</p>\n$body")
+}
+
+/// Usage: `vault [VAULT_DIR] [PORT]`
+///
+/// `VAULT_DATABASE` is the path of the database. `VAULT_HOSTS` opens the viewer to the network, and
+/// lists the host names it answers to.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let root = if args.len() > 0 { args[0].clone() } else { DEFAULT_ROOT }
+        let port = if args.len() > 1 {
+            let n = std.num.parse_u64(args[1]) ?? 0
+            if n == 0 || n > 65535 {
+                std.sys.Stdio.eprintln("The port must be a number from 1 to 65535, got ${args[1]}")
+                return 2
+            }
+            n.to_u16()
+        } else {
+            DEFAULT_PORT
+        }
+        let database = std.sys.Env.var("VAULT_DATABASE") ?? DATABASE
+        let hosts: Option<Vec<str>> = if std.sys.Env.var("VAULT_HOSTS") is .Some(list) { .Some(host_names(list)) } else { .None }
+        let open = hosts is .Some(_)
+        try {
+            provide { sql.sqlite.Open(database, .{}) } {
+                let filled = has_table("products")? && has_table("recipes")? && has_table("images")?
+                let folder = std.sys.Fs.exists(root)?
+                // An import from nothing would leave an empty database that is never filled again.
+                if !folder && (args.len() > 0 || !filled) {
+                    std.sys.Stdio.eprintln("There is no folder $root${if filled { "" } else { ", and $database has yet to be filled from one. Name your vault: vault VAULT_DIR" }}")
+                    return 1
+                }
+                if set_up_products(root)? is .Some(message) { std.sys.Stdio.eprintln(message) }
+                if set_up_recipes(root)? is .Some(message) { std.sys.Stdio.eprintln(message) }
+                if set_up_images(root)? is .Some(message) { std.sys.Stdio.eprintln(message) }
+                let count = contents(root)?.len()
+                provide { Viewer(root, hosts) } {
+                    run(port, open, if folder { "$root and $database" } else { database.clone() }, count) catch {
+                        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+                        // Both kinds of conflict are bugs in the route list above.
+                        e => {
+                            std.sys.Stdio.eprintln("Could not set up the routes: $e")
+                            return 1
+                        },
+                    }
+                }
+            }
+            0
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("Could not start on port $port: $kind $path")
+                1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("A note to import is not valid UTF-8")
+                1
+            },
+            e => {
+                std.sys.Stdio.eprintln("Could not use the database $database: $e")
+                1
+            },
+        }
+    }
+}
+
+/// Serves until Ctrl-C or SIGTERM.
+priv fn run(port: u16, open: bool, source: str, count: u64)
+    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    let listener = http.listen_on(if open { http.ANY_ADDR } else { http.LOOPBACK }, port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    std.sys.Stdio.eprintln("Serving $count pages from $source at http://localhost:$port")
+    http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+}

@@ -1,0 +1,47 @@
+/// Unicode helpers for file names and search.
+namespace vault
+
+/// Joins base letters and combining marks. macOS often stores `ń` in a file name as `n` plus an
+/// accent, while a link typed in a note holds the single letter, so both are brought to one form.
+pub fn compose(s: str) -> str {
+    let out: str = ""
+    let held: Option<std.text.Char> = .None
+    for c in s.chars() {
+        let next: std.text.Char = c
+        if held is .Some(h) {
+            if std.text.compose(h, c) is .Some(joined) {
+                next = joined
+            } else {
+                std.text.push_char(mut out, h)
+            }
+        }
+        held = .Some(next)
+    }
+    if held is .Some(h) { std.text.push_char(mut out, h) }
+    out
+}
+
+/// Lowercases `s` and writes each Polish letter as its base letter followed by `mark`. With an empty
+/// mark, `losos` finds `Łosoś`. With `~`, which sorts after `z`, `ł` lands between `l` and `m`.
+pub fn fold(s: str, mark: str) -> str {
+    std.text.lower(compose(s))
+        .replace("ą", "a$mark")
+        .replace("ć", "c$mark")
+        .replace("ę", "e$mark")
+        .replace("ł", "l$mark")
+        .replace("ń", "n$mark")
+        .replace("ó", "o$mark")
+        .replace("ś", "s$mark")
+        .replace("ź", "z$mark")
+        .replace("ż", "z$mark$mark")
+}
+
+/// `path` as an absolute URL path, with every segment percent-encoded.
+pub fn url_of(path: str) -> str {
+    let out: str = ""
+    for part in path.split("/") {
+        out.push("/")
+        std.url.encode_component(mut out, part)
+    }
+    out
+}

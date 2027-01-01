@@ -1,0 +1,52 @@
+/// Full-text search over the notes.
+namespace vault
+
+pub struct Hit {
+    pub entry: u64
+    /// The first line that holds one of the words, or empty when only the name matches.
+    pub line: str
+}
+
+/// Notes whose name and text together hold every word of `query`, name matches first. Case and
+/// Polish accents are ignored.
+pub fn search(root: str, entries: Vec<Entry>, query: str) -> Vec<Hit> needs { std.sys.Fs, sql.Db } fails { sql.Error } {
+    let words = fold(query, "").split(" ").filter { w => !w.is_empty() }
+    let named: Vec<Hit> = []
+    let others: Vec<Hit> = []
+    if words.len() == 0 { return named }
+    for i in 0..entries.len() {
+        if !is_text(entries[i]) { continue }
+        let name = fold(entries[i].name, "")
+        let text = if entries[i].recipe != 0 {
+            if load_recipe(entries[i].recipe)? is .Some(r) { recipe_text(r) } else { "" }
+        } else if entries[i].path == PRODUCTS_NOTE {
+            products_text()?
+        } else {
+            std.sys.Fs.read_text(std.path.join(root, entries[i].disk)) ?? ""
+        }
+        let lines = body_lines(text)
+        let body = fold(std.text.join(lines, "\n"), "")
+        if !words.all({ w => name.contains(w) || body.contains(w) }) { continue }
+        let hit = Hit { entry: i, line: first_match(lines, words) }
+        if words.all({ w => name.contains(w) }) { named.push(hit) } else { others.push(hit) }
+    }
+    for hit in move others { named.push(hit) }
+    named
+}
+
+pub fn is_text(e: Entry) -> bool { e.is_note || e.path.ends_with(".txt") }
+
+priv fn first_match(lines: Vec<str>, words: Vec<str>) -> str {
+    for line in lines {
+        let folded = fold(line, "")
+        if words.any({ w => folded.contains(w) }) {
+            let cells = line.replace("[[", "").replace("]]", "").split("|")
+            let kept: Vec<str> = []
+            for cell in cells {
+                if !cell.trim().is_empty() { kept.push(cell.trim()) }
+            }
+            return std.text.join(kept, " · ")
+        }
+    }
+    ""
+}

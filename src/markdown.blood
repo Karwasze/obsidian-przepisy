@@ -1,0 +1,95 @@
+/// Turns Obsidian's Markdown into standard Markdown, then into HTML.
+namespace vault
+
+/// The `href` of a link whose note does not exist. The stylesheet greys it out.
+const MISSING: str = "#missing"
+
+pub fn render_note(src: str, entries: Vec<Entry>) -> str {
+    md.to_html_with(to_markdown(src, entries), md.Options { heading_ids: true, ..md.Options.gfm() })
+}
+
+/// Drops the properties block, resolves wikilinks, and keeps single line breaks, as Obsidian does.
+pub fn to_markdown(src: str, entries: Vec<Entry>) -> str {
+    let out: str = ""
+    let in_code = false
+    let in_table = false
+    for line in body_lines(src) {
+        let start = line.trim()
+        let fence = start.starts_with("```") || start.starts_with("~~~")
+        if fence { in_code = !in_code }
+        if in_code || fence {
+            out.push("$line\n")
+            in_table = false
+            continue
+        }
+        let row = start.starts_with("|")
+        // GFM would read a line right below a table as one more row.
+        if in_table && !row { out.push("\n") }
+        in_table = row
+        out.push(replace_links(line, entries))
+        out.push(if row || start.is_empty() { "\n" } else { "  \n" })
+    }
+    out
+}
+
+/// The lines of `src` after its `---` properties block, if it has one.
+pub fn body_lines(src: str) -> Vec<str> {
+    let lines = src.replace("\r\n", "\n").lines()
+    if lines.len() == 0 || lines[0].trim() != "---" { return lines }
+    for i in 1..lines.len() {
+        if lines[i].trim() == "---" { return lines.slice(i + 1, lines.len()) }
+    }
+    lines
+}
+
+/// Rewrites `[[note]]`, `[[note|label]]` and `![[image.png]]` outside of inline code.
+priv fn replace_links(line: str, entries: Vec<Entry>) -> str {
+    let out: str = ""
+    let rest = line.clone()
+    while (try rest.find("[[")).ok() is .Some(open) {
+        let .Some(close) = (try rest.find_from("]]", open)).ok() else { break }
+        let embed = open > 0 && rest.byte(open - 1) == '!'
+        let start = if embed { open - 1 } else { open }
+        out.push(rest[0..start])
+        if ticks(out) % 2 == 1 {
+            out.push(rest[start..close + 2])
+        } else {
+            out.push(link(rest[open + 2..close], embed, entries))
+        }
+        rest = rest[close + 2..rest.len()].clone()
+    }
+    out.push(rest)
+    out
+}
+
+priv fn ticks(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '`' { n += 1 }
+    }
+    n
+}
+
+/// The Markdown for one wikilink. Only an embedded file that is not a note becomes an image.
+priv fn link(inner: str, embed: bool, entries: Vec<Entry>) -> str {
+    // Inside a table the separator is written `\|`.
+    let parts = inner.replace("\\|", "|").split("|")
+    let target = parts[0].split("#")[0].trim()
+    let label = escape_label(if parts.len() > 1 && !embed { parts[1].trim() } else { parts[0].trim() })
+    let .Some(i) = find_link(entries, target) else {
+        return "[$label]($MISSING)"
+    }
+    let url = url_of(entries[i].path)
+    if embed && !entries[i].is_note { "![$label]($url)" } else { "[$label]($url)" }
+}
+
+priv fn escape_label(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        let one: str = ""
+        std.text.push_char(mut one, c)
+        if "\\`*_[]<>&~|!".contains(one) { out.push("\\") }
+        out.push(one)
+    }
+    out
+}

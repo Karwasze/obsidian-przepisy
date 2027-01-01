@@ -1,0 +1,198 @@
+/// The product list. It lives in an SQLite database, first filled from the vault's own note.
+namespace vault
+
+/// The note the products come from. The viewer shows the database in its place.
+const PRODUCTS_NOTE: str = "Lista produktów.md"
+/// What the note, and so the page, writes for a product with no calories worth counting.
+const NEGLIGIBLE: str = "pomijalny"
+const MAX_KCAL: u64 = 1000
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Product {
+    pub id: i64
+    pub name: str
+    /// Per 100 g, or `.None` when negligible.
+    pub kcal: Option<i64>
+    pub info: str
+}
+
+/// Creates the table and fills it from the note, both or neither. Does nothing once the table
+/// exists, so products deleted later stay deleted. Returns a message when it imported.
+pub fn set_up_products(root: str) -> Option<str> needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError, std.Malformed } {
+    if has_table("products")? { return .None }
+    let entries = scan(root)?
+    let found: Vec<Product> = []
+    if find_path(entries, PRODUCTS_NOTE) is .Some(i) {
+        found = parse_products(std.sys.Fs.read_text(std.path.join(root, entries[i].disk))?)
+    }
+    let repeated = sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"CREATE TABLE products(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, kcal INTEGER CHECK (kcal >= 0), info TEXT NOT NULL DEFAULT '')")?
+        let skipped: Vec<str> = []
+        for p in found {
+            let added = tx.exec(sql"INSERT OR IGNORE INTO products(name, kcal, info) VALUES(${p.name}, ${p.kcal}, ${p.info})")?
+            if added == 0 { skipped.push(p.name.clone()) }
+        }
+        skipped
+    })?
+    let message = "Imported ${found.len() - repeated.len()} products from $PRODUCTS_NOTE"
+    if repeated.len() > 0 { message.push(", skipping repeated names: ${std.text.join(repeated, ", ")}") }
+    .Some(message)
+}
+
+/// Reads rows like `| Jajka | 100g - 131kcal (1 sztuka) |`. A second cell in any other form is kept
+/// whole in `info`.
+pub fn parse_products(src: str) -> Vec<Product> {
+    let found: Vec<Product> = []
+    for line in body_lines(src) {
+        let cells = line.trim().split("|")
+        if cells.len() != 4 { continue }
+        let name = compose(cells[1].trim())
+        let value = cells[2].trim()
+        if name.is_empty() || name.starts_with("---") { continue }
+        let p = Product { id: 0, name, kcal: .None, info: "" }
+        if value != NEGLIGIBLE {
+            p.info = value.clone()
+            if value.starts_with("100g - ") && (try value.find("kcal")).ok() is .Some(end) {
+                let number: Option<u64> = try std.num.parse_u64(value[7..end])
+                if number is .Some(n) {
+                    p.kcal = .Some(n.to_i64())
+                    p.info = unwrap_parens(value[end + 4..value.len()].trim())
+                }
+            }
+        }
+        found.push(p)
+    }
+    found
+}
+
+pub fn unwrap_parens(s: str) -> str {
+    if s.len() >= 2 && s.starts_with("(") && s.ends_with(")") { s[1..s.len() - 1].clone() } else { s.clone() }
+}
+
+/// Every product, in the order they were added.
+pub fn all_products() -> Vec<Product> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, kcal, info FROM products ORDER BY id".query_as<Product>()?
+}
+
+pub fn product(id: i64) -> Option<Product> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, kcal, info FROM products WHERE id = $id".query_opt<Product>()?
+}
+
+/// The list as lines of text, for search.
+pub fn products_text() -> str needs { sql.Db } fails { sql.Error } {
+    let out: str = ""
+    for p in all_products()? { out.push("| ${p.name} | ${kcal_text(p)} | ${p.info} |\n") }
+    out
+}
+
+priv fn kcal_text(p: Product) -> str {
+    match p.kcal {
+        .Some(n) => "$n kcal",
+        .None => NEGLIGIBLE,
+    }
+}
+
+/// Adds the product in `form`, or changes the one its `id` names. Returns what is wrong with the
+/// form, if anything.
+pub fn save_product(form: Vec<(str, str)>) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let p = match read_form(form) {
+        .Ok(p) => p,
+        .Err(problem) => return .Some(problem),
+    }
+    for other in all_products()? {
+        if other.id != p.id && std.text.lower(other.name) == std.text.lower(p.name) {
+            return .Some("“${other.name}” is already on the list.")
+        }
+    }
+    if p.id == 0 {
+        let _ = sql"INSERT INTO products(name, kcal, info) VALUES(${p.name}, ${p.kcal}, ${p.info})".exec()?
+    } else {
+        let changed = sql"UPDATE products SET name = ${p.name}, kcal = ${p.kcal}, info = ${p.info} WHERE id = ${p.id}".exec()?
+        if changed == 0 { return .Some("This product was deleted in the meantime.") }
+    }
+    .None
+}
+
+priv fn read_form(form: Vec<(str, str)>) -> Result<Product, str> {
+    let name = compose((http.Form.get_cloned(form, "name") ?? "").trim())
+    if name.is_empty() { return .Err("Enter a name.") }
+    let typed = (http.Form.get_cloned(form, "kcal") ?? "").trim()
+    let kcal: Option<i64> = .None
+    if !typed.is_empty() {
+        let n = std.num.parse_u64(typed) ?? MAX_KCAL + 1
+        if n > MAX_KCAL { return .Err("Calories must be a whole number from 0 to $MAX_KCAL.") }
+        kcal = .Some(n.to_i64())
+    }
+    let info = (http.Form.get_cloned(form, "info") ?? "").trim()
+    .Ok(Product { id: form_id(form), name, kcal, info })
+}
+
+/// The `id` in `form`, or 0, which no product has.
+pub fn form_id(form: Vec<(str, str)>) -> i64 {
+    std.num.parse_i64(http.Form.get_cloned(form, "id") ?? "") ?? 0
+}
+
+pub fn delete_product(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM products WHERE id = $id".exec()?
+}
+
+pub fn products_html(products: Vec<Product>) -> str {
+    let out = """
+<h1>Lista produktów</h1>
+<p><a href="/-/products/edit">Add a product</a></p>
+<table class="products">
+<thead><tr><th>Product</th><th class="num">kcal / 100 g</th><th>Notes</th><th><span class="sr">Edit</span></th></tr></thead>
+<tbody>
+
+"""
+    for p in products {
+        let name = html.escape_text(p.name)
+        let kcal = match p.kcal {
+            .Some(n) => "$n",
+            .None => NEGLIGIBLE,
+        }
+        out.push("<tr data-kcal=\"${p.kcal ?? 0}\"><td>$name</td><td class=\"num\">$kcal</td><td>${html.escape_text(p.info)}</td>")
+        out.push("<td><a href=\"/-/products/edit?id=${p.id}\" aria-label=\"Edit ${html.escape_attr(p.name)}\">Edit</a></td></tr>\n")
+    }
+    out.push("</tbody>\n</table>")
+    out
+}
+
+/// The form for one product, with the values as typed when `problem` sends the user back to it.
+pub fn product_form(form: Vec<(str, str)>, problem: str) -> str {
+    let id = form_id(form)
+    let name = html.escape_attr(http.Form.get_cloned(form, "name") ?? "")
+    let kcal = html.escape_attr(http.Form.get_cloned(form, "kcal") ?? "")
+    let info = html.escape_attr(http.Form.get_cloned(form, "info") ?? "")
+    let title = if id == 0 { "Add a product" } else { "Edit product" }
+    let alert = if problem.is_empty() { "" } else { "<p class=\"problem\" role=\"alert\">${html.escape_text(problem)}</p>" }
+    let out = """
+<h1>$title</h1>
+$alert
+<form class="edit" method="post" action="/-/products/save">
+<input type="hidden" name="id" value="$id">
+<label>Name<input name="name" value="$name" required autocomplete="off"></label>
+<label>kcal per 100 g<input name="kcal" value="$kcal" type="number" min="0" max="$MAX_KCAL" aria-describedby="kcal-help"></label>
+<p id="kcal-help">Leave empty if negligible ($NEGLIGIBLE).</p>
+<label>Notes<input name="info" value="$info" autocomplete="off"></label>
+<p><button>Save</button> <a href="/-/products">Cancel</a></p>
+</form>
+
+"""
+    if id != 0 {
+        out.push("""
+<details class="delete"><summary>Delete this product</summary>
+<form method="post" action="/-/products/delete"><input type="hidden" name="id" value="$id"><button>Delete permanently</button></form>
+</details>
+""")
+    }
+    out
+}
+
+pub fn Product.to_form(p: Product) -> Vec<(str, str)> {
+    let kcal = match p.kcal {
+        .Some(n) => "$n",
+        .None => "",
+    }
+    [("id", "${p.id}"), ("name", p.name.clone()), ("kcal", kcal), ("info", p.info.clone())]
+}

@@ -1,0 +1,16 @@
+# Overrides for running on microk8s (vs minikube).
+# Apply with:  helm ... -f values-microk8s.yaml
+#
+# microk8s runs on the host network, so a NodePort is directly reachable at
+# http://<host-ip>:30432 — no tunnel needed.
+service:
+  type: NodePort
+  port: 4321
+  nodePort: 30432
+
+# Publish the app on host port 4321, so http://<host>:4321 works too.
+hostPort: 4321
+
+# storageclass created by the microk8s `hostpath-storage` addon.
+persistence:
+  storageClass: microk8s-hostpath

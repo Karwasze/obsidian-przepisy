@@ -1,0 +1,303 @@
+namespace vault
+
+priv fn entry(path: str, name: str) -> Entry {
+    Entry { path: path.clone(), disk: path.clone(), name: name.clone(), is_note: path.ends_with(".md") }
+}
+
+priv fn sample() -> Vec<Entry> {
+    [entry("Przepisy/Łosoś.md", "Łosoś"), entry("Tydzień 1 (a).md", "Tydzień 1 (a)"), entry("foto 1.png", "foto 1.png")]
+}
+
+/// `Łosoś` and `Przekąski` as macOS may store them, with separate accents.
+priv fn seed() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/v/Przeka\u{328}ski")?
+    std.sys.Fs.make_dir_all("/v/.obsidian")?
+    std.sys.write_text("/v/Przeka\u{328}ski/Łosos\u{301}.md", "---\ndg-publish: true\n---\n| Ryż | 100g |\n| --- | --- |\n")?
+    std.sys.write_text("/v/Home.md", "[[Łosoś]]\n[[Nie ma]]\n<script>alert(1)</script>\n")?
+    std.sys.write_text("/v/.obsidian/app.json", "secret")?
+    std.sys.write_text("/outside.md", "secret")?
+}
+
+priv fn body(r: http.Response) -> str fails { std.Malformed } { std.bytes.to_str(r.body.as_bytes())? }
+
+test "accents are composed and folded" {
+    assert compose("Tydzien\u{301}") == "Tydzień"
+    assert compose("Przeka\u{328}ski") == "Przekąski"
+    assert fold("ŁOSOŚ", "") == "losos"
+    assert fold("Łosoś", "~") > fold("Lz", "~") && fold("Łosoś", "~") < fold("Makaron", "~")
+}
+
+test "wikilinks resolve by name, label and image" {
+    let out = to_markdown("[[łosoś|ryba]] ![[foto 1.png]] [[Brak]] `[[Łosoś]]`", sample())
+    assert out.contains("[ryba](/Przepisy/%C5%81oso%C5%9B.md)")
+    assert out.contains("![foto 1.png](/foto%201.png)")
+    assert out.contains("[Brak](#missing)")
+    assert out.contains("`[[Łosoś]]`")
+}
+
+test "a link to a name with parentheses stays whole" {
+    assert render_note("[[Tydzień 1 (a)]]", sample()).contains(">Tydzień 1 (a)</a>")
+}
+
+test "line breaks are kept and an image below a table leaves the table" {
+    let out = render_note("---\na: b\n---\n[[Łosoś]]\n[[Łosoś]]\n\n| a | b |\n| - | - |\n| c | d |\n![[foto 1.png]]\n", sample())
+    assert out.contains("<br")
+    assert !out.contains("a: b")
+    let end = out.find("</table>")?
+    assert out.find("<img")? > end
+}
+
+test "the viewer serves notes and nothing outside the vault" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        seed()?
+        let _ = set_up_products("/v")?
+        let _ = set_up_recipes("/v")?
+        let _ = set_up_images("/v")?
+        provide { Viewer("/v", .None) } {
+            let home = http.call(.Get, "/Home.md")
+            assert home.status == 200
+            assert body(home)?.contains("href=\"/Przek%C4%85ski/%C5%81oso%C5%9B.md\">Łosoś</a>")
+            assert !body(home)?.contains("<script>")
+            let note = http.call(.Get, "/Przek%C4%85ski/%C5%81oso%C5%9B.md")
+            assert note.status == 200 && body(note)?.contains("<table>")
+            assert http.call(.Get, "/.obsidian/app.json").status == 404
+            assert http.call(.Get, "/..%2Foutside.md").status == 404
+            assert http.call(.Get, "/", "Host: evil.example\r\n").status == 403
+            assert http.call(.Put, "/").status == 405
+            assert http.call(.Post, "/").status == 403
+        }
+    }
+}
+
+test "only the viewer's own pages may run scripts" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        seed()?
+        let _ = set_up_products("/v")?
+        let _ = set_up_recipes("/v")?
+        let _ = set_up_images("/v")?
+        std.sys.write_text("/v/page.html", "<script>alert(1)</script>")?
+        provide { Viewer("/v", .None) } {
+            let policy = http.call(.Get, "/").header("Content-Security-Policy") ?? ""
+            assert policy.contains("script-src 'self'")
+            let raw = http.call(.Get, "/page.html").header("Content-Security-Policy") ?? ""
+            assert raw.contains("default-src 'none'") && !raw.contains("script-src")
+            assert http.call(.Get, "/-/script.js").status == 200
+        }
+    }
+}
+
+test "search ignores accents and needs every word" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        seed()?
+        let _ = set_up_products("/v")?
+        let _ = set_up_recipes("/v")?
+        let _ = set_up_images("/v")?
+        let entries = scan("/v")?
+        assert entries.len() == 2
+        assert search("/v", entries, "losos")?.len() == 2
+        let both = search("/v", entries, "ŁOSOS 100g")?
+        assert both.len() == 1 && both[0].line == "Ryż · 100g"
+        assert search("/v", entries, "  ")?.len() == 0
+        assert search("/v", entries, "dg-publish")?.len() == 0
+    }
+}
+
+const NOTE: str = "| Mięso | 100g - 134kcal |\n| --- | --- |\n| Jajka | 100g - 131kcal (1 sztuka - 79kcal) |\n| Koperek | pomijalny |\n| Mięso | 100g - 134kcal |\n| Woda | do smaku |\n"
+
+priv fn post(path: str, body: str) -> http.Response needs { http.App } {
+    http.call(.Post, path, "Host: localhost\r\nOrigin: http://localhost\r\nContent-Type: application/x-www-form-urlencoded\r\n", body)
+}
+
+test "products are read from the note, first row included" {
+    let found = parse_products(NOTE)
+    assert found.len() == 5
+    assert found[0] == Product { id: 0, name: "Mięso", kcal: .Some(134), info: "" }
+    assert found[1] == Product { id: 0, name: "Jajka", kcal: .Some(131), info: "1 sztuka - 79kcal" }
+    assert found[2] == Product { id: 0, name: "Koperek", kcal: .None, info: "" }
+    assert found[4] == Product { id: 0, name: "Woda", kcal: .None, info: "do smaku" }
+}
+
+test "products are imported once, then changed through the forms" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        std.sys.Fs.make_dir_all("/v")?
+        std.sys.write_text("/v/Lista produkto\u{301}w.md", NOTE)?
+        assert set_up_products("/v")? is .Some(_)
+        assert set_up_recipes("/v")? is .Some(_)
+        assert set_up_images("/v")? is .Some(_)
+        assert set_up_products("/v")? is .None
+        assert all_products()?.len() == 4
+        provide { Viewer("/v", .None) } {
+            assert body(http.call(.Get, "/Lista%20produkt%C3%B3w.md"))?.contains("<td>Jajka</td>")
+            assert post("/-/products/save", "id=0&name=Kasza+%3Cb%3E&kcal=350&info=").status == 303
+            assert body(http.call(.Get, "/-/products"))?.contains("Kasza &lt;b&gt;")
+            assert post("/-/products/save", "id=2&name=Jajko&kcal=&info=x").status == 303
+            assert product(2)? == .Some(Product { id: 2, name: "Jajko", kcal: .None, info: "x" })
+            assert post("/-/products/save", "id=0&name=MI%C4%98SO&kcal=1").status == 422
+            assert post("/-/products/save", "id=0&name=Nowy&kcal=abc").status == 422
+            assert post("/-/products/save", "id=0&name=+&kcal=1").status == 422
+            assert post("/-/products/delete", "id=1").status == 303
+            assert all_products()?.len() == 4
+            assert http.call(.Post, "/-/products/delete", "Origin: http://evil.example\r\n", "id=2").status == 403
+            assert http.call(.Post, "/-/products/delete", "", "id=2").status == 403
+            assert product(2)? is .Some(_)
+        }
+        assert search("/v", contents("/v")?, "kasza")?.len() == 1
+    }
+}
+
+test "amounts are read in every form the notes use" {
+    assert parse_amount("62g (1 sztuka) - 192kcal") == Amount { grams: .Some(62.0), measure: "1 sztuka", kcal: .Some(192) }
+    assert parse_amount("62,5g (pół paczki) - 60kcal") == Amount { grams: .Some(62.5), measure: "pół paczki", kcal: .Some(60) }
+    assert parse_amount("100g -137kcal") == Amount { grams: .Some(100.0), measure: "", kcal: .Some(137) }
+    assert parse_amount("50 - 175kcal") == Amount { grams: .Some(50.0), measure: "", kcal: .Some(175) }
+    assert parse_amount("13g - 57g") == Amount { grams: .Some(13.0), measure: "", kcal: .Some(57) }
+    assert parse_amount("2 sztuki - 62 kcal") == Amount { grams: .None, measure: "2 sztuki", kcal: .Some(62) }
+    assert parse_amount("3 łyżki - 30g") == Amount { grams: .Some(30.0), measure: "3 łyżki", kcal: .None }
+    assert parse_amount("5 - 10g") == Amount { grams: .None, measure: "5 - 10g", kcal: .None }
+    assert parse_amount("240g") == Amount { grams: .Some(240.0), measure: "", kcal: .None }
+    assert parse_amount("Pomijalne") == Amount { grams: .None, measure: "Pomijalne", kcal: .None }
+}
+
+const RECIPE: str = """
+* Smaczne
+| Mięso | 100g - 134kcal |
+| --- | --- |
+| Zaatar | 100g - 335kcal |
+
+### Sos (4 porcje)
+| Jajka | 60g - 79kcal |
+| --- | --- |
+| Suma | 79kcal |
+
+| | 500 | 450 |
+| --- | --- | --- |
+| Mięso | 200g - 268kcal | 0 :( |
+| Jajka | 100g - 200kcal | 60g (1 sztuka) - 79kcal |
+| Sos | 20g - 20kcal | 20g - 20kcal |
+| Suma | 488kcal | 99kcal |
+## Zakupy na dwa dni:
+| Mięso | 400g |
+| --- | --- |
+"""
+
+priv fn seed_recipe() needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error, std.Malformed } {
+    std.sys.Fs.make_dir_all("/v/Przepisy/Obiady")?
+    std.sys.write_text("/v/Lista produktów.md", NOTE)?
+    std.sys.write_text("/v/Przepisy/Obiady/Gulasz.md", RECIPE)?
+    std.sys.write_text("/v/Tydzień.md", "[[Gulasz]]")?
+    let _ = set_up_products("/v")?
+    let _ = set_up_recipes("/v")?
+    let _ = set_up_images("/v")?
+}
+
+test "a recipe note becomes linked ingredients, sauces and a shopping list" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        seed_recipe()?
+        assert set_up_recipes("/v")? is .None
+        // Zaatar was only known to the recipe.
+        assert find_product(all_products()?, "zaatar") is .Some(_)
+        let .Some(r) = load_recipe(1)? else { fail std.Malformed { at: 0 } }
+        assert r.name == "Gulasz" && r.category == "Obiady" && r.notes == "* Smaczne"
+        assert r.shopping_title == "Zakupy na dwa dni" && r.shopping.len() == 1
+        assert r.parts.len() == 2 && r.parts[0].title == "Sos" && r.parts[0].portions == 4
+        let dish = r.parts[1]
+        assert dish.title == "" && dish.portions == 1
+        assert dish.variants == ["500", "450"]
+        assert dish.rows[0].product == 1 && dish.rows[0].amounts[1] is .None
+        // The hand-written 200 differs from the product's 131, so it stays.
+        assert dish.rows[1].amounts[0] is .Some(a) && a.kcal == .Some(200)
+        assert dish.rows[1].amounts[1] is .Some(b) && b.kcal is .None
+        assert dish.rows[2].product == 0
+        assert dish.total(0) == 488 && dish.total(1) == 99
+    }
+}
+
+test "recipes are served in place of their notes and follow the products" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        seed_recipe()?
+        provide { Viewer("/v", .None) } {
+            assert body(http.call(.Get, "/Tydzie%C5%84.md"))?.contains("href=\"/Przepisy/Obiady/Gulasz.md\">Gulasz</a>")
+            assert body(http.call(.Get, "/Przepisy/Obiady/Gulasz.md"))?.contains("<td>488 kcal</td>")
+            assert post("/-/products/save", "id=1&name=Mi%C4%99so&kcal=100&info=").status == 303
+            assert body(http.call(.Get, "/Przepisy/Obiady/Gulasz.md"))?.contains("<td>420 kcal</td>")
+            assert post("/-/products/delete", "id=1").status == 409
+            assert post("/-/recipes/save", "data=nonsense").status == 400
+            assert post("/-/recipes/delete", "id=1").status == 303
+            assert http.call(.Get, "/Przepisy/Obiady/Gulasz.md").status == 404
+            assert post("/-/products/delete", "id=1").status == 303
+        }
+    }
+}
+
+test "the editor's recipe is checked, linked and saved" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        seed_recipe()?
+        let cell = Amount { grams: .Some(50.0), measure: " pół ", kcal: .None }
+        let r = blank_recipe()
+        r.name = " Zupa "
+        r.category = "Obiady"
+        r.parts[0].rows = [
+            Ingredient { name: "mięso", product: 0, per100: .None, amounts: [.Some(cell)] },
+            Ingredient { name: "", product: 0, per100: .None, amounts: [.None] },
+        ]
+        let .Ok(id) = save_recipe(r)? else { fail std.Malformed { at: 0 } }
+        let .Some(saved) = load_recipe(id)? else { fail std.Malformed { at: 1 } }
+        assert saved.name == "Zupa" && saved.parts[0].rows.len() == 1
+        assert saved.parts[0].rows[0].name == "Mięso" && saved.parts[0].rows[0].product == 1
+        assert saved.parts[0].total(0) == 67
+        // The same name again, a slash, and no name.
+        assert save_recipe(r)? is .Err(_)
+        r.name = "a/b"
+        assert save_recipe(r)? is .Err(_)
+        r.name = " "
+        assert save_recipe(r)? is .Err(_)
+        // Saving twice replaces the contents.
+        saved.notes = "nowe"
+        assert save_recipe(saved)? is .Ok(_)
+        assert load_recipe(id)? == .Some(saved)
+        assert sql"SELECT count(*) FROM recipe_parts WHERE recipe_id = $id".scalar<i64>()? == 1
+    }
+}
+
+test "recipes, their pictures and products are served without the folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        std.sys.Fs.make_dir_all("/v/Przepisy/Obiady")?
+        std.sys.write_text("/v/Przepisy/Obiady/Gulasz.md", "$RECIPE\n![[foto 1.png|300]]\n")?
+        std.sys.write_text("/v/foto 1.png", "obraz")?
+        std.sys.write_text("/v/inne.png", "nic")?
+        let _ = set_up_products("/v")?
+        let _ = set_up_recipes("/v")?
+        assert set_up_images("/v")? is .Some(_)
+        assert set_up_images("/v")? is .None
+        assert all_images()?.len() == 1
+        provide { Viewer("/gone", .None) } {
+            let home = body(http.call(.Get, "/"))?
+            assert home.contains("<h2>Obiady</h2>") && home.contains("href=\"/Lista%20produkt%C3%B3w.md\"")
+            assert !home.contains("foto 1.png")
+            assert body(http.call(.Get, "/Przepisy/Obiady/Gulasz.md"))?.contains("src=\"/foto%201.png\"")
+            let picture = http.call(.Get, "/foto%201.png")
+            assert picture.header("Content-Type") == .Some("image/png")
+            assert body(picture)? == "obraz"
+            assert http.call(.Get, "/inne.png").status == 404
+        }
+    }
+}
+
+test "the viewer answers only to the host names it is given" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        seed_recipe()?
+        let _ = set_up_images("/v")?
+        provide { Viewer("/v", .None) } {
+            assert http.call(.Get, "/", "Host: 192.168.1.5:4321\r\n").status == 403
+        }
+        provide { Viewer("/v", .Some(host_names("Przepisy, example.com,"))) } {
+            assert http.call(.Get, "/", "Host: przepisy:4321\r\n").status == 200
+            assert http.call(.Get, "/", "Host: 192.168.1.5:4321\r\n").status == 200
+            assert http.call(.Get, "/", "Host: evil.example\r\n").status == 403
+            assert http.call(.Get, "/", "Host: 1.2.3.evil\r\n").status == 403
+            let form = "Content-Type: application/x-www-form-urlencoded\r\n"
+            assert http.call(.Post, "/-/recipes/delete", "Host: example.com\r\nOrigin: https://evil.example\r\n$form", "id=1").status == 403
+            assert http.call(.Post, "/-/recipes/delete", "Host: example.com\r\nOrigin: https://example.com\r\n$form", "id=1").status == 303
+        }
+    }
+}

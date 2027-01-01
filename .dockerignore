@@ -1,0 +1,5 @@
+# Only the source. The database must never end up in an image.
+*
+!package.blood
+!package.lock
+!src

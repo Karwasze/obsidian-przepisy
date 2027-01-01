@@ -1,0 +1,310 @@
+/// Reads the recipe notes into the database, once. The notes are tables typed by hand, so this knows
+/// their habits: a price list per 100 g, a table with a column per variant, tables for sauces and
+/// doughs, and a shopping list.
+namespace vault
+
+/// Names that mean a product spelled differently, where the spelling alone doesn't show it.
+priv const ALIASES: [(str, str); 7] = [
+    ("jajko", "Jajka"),
+    ("4 jajka", "Jajka"),
+    ("kurczak", "Mięso z kurczaka + oliwa"),
+    ("kurczak (mięso z kurczaka)", "Mięso z kurczaka + oliwa"),
+    ("ciasto na pizzę", "Ciasto na pizze"),
+    ("ajwar", "Ajvar (Podravka)"),
+    ("jogurt naturalny tłusty", "Jogurt naturalny kremowy"),
+]
+
+/// A hand-written figure this close to the calculated one is taken as rounding.
+priv const ROUNDING: i64 = 2
+
+pub struct Draft {
+    pub recipe: Recipe
+    /// The note's own list of calories per 100 g.
+    pub prices: Vec<Product>
+}
+
+/// Creates the recipe tables and fills them from the notes, all or nothing. Does nothing once the
+/// tables exist. Products that only recipes knew are added to the list. Returns what it did.
+pub fn set_up_recipes(root: str) -> Option<str> needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError, std.Malformed } {
+    if has_table("recipes")? { return .None }
+    let drafts: Vec<Draft> = []
+    for e in scan(root)? {
+        let parts = e.path.split("/")
+        if !e.is_note || !e.path.starts_with(RECIPES_DIR) || parts.len() != 3 { continue }
+        drafts.push(parse_recipe(std.sys.Fs.read_text(std.path.join(root, e.disk))?, parts[1], e.name))
+    }
+    let added = sql.tx_write({ mut tx =>
+        provide { sql.InTx(tx.id()) } { import_drafts(drafts)? }
+    })?
+    let message = "Imported ${drafts.len()} recipes from $RECIPES_DIR"
+    if added.len() > 0 { message.push(" and added their products: ${std.text.join(added, ", ")}") }
+    .Some(message)
+}
+
+priv fn import_drafts(drafts: Vec<Draft>) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    create_recipe_tables()?
+    let added: Vec<str> = []
+    for d in drafts {
+        for p in d.prices {
+            let products = all_products()?
+            if match_product(products, p.name, p.kcal, .Some(100.0)) is .Some(_) { continue }
+            let _ = sql"INSERT INTO products(name, kcal, info) VALUES(${p.name}, ${p.kcal}, '')".exec()?
+            added.push(p.name.clone())
+        }
+    }
+    let products = all_products()?
+    for d in drafts { let _ = store_recipe(link_products(d.recipe, products))? }
+    added
+}
+
+/// Points ingredients at products. Calories that follow from the product are dropped, so that they
+/// are calculated from then on. Others stay as written.
+pub fn link_products(r: Recipe, products: Vec<Product>) -> Recipe {
+    let parts: Vec<Part> = []
+    for part in r.parts {
+        let rows: Vec<Ingredient> = []
+        for row in part.rows { rows.push(link_row(row, products)) }
+        parts.push(Part { title: part.title.clone(), portions: part.portions, variants: part.variants.clone(), rows })
+    }
+    let out = r.clone()
+    out.parts = parts
+    out
+}
+
+priv fn link_row(row: Ingredient, products: Vec<Product>) -> Ingredient {
+    let grams: Option<f64> = .None
+    let kcal: Option<i64> = .None
+    for cell in row.amounts {
+        if cell is .Some(a) && a.grams is .Some(_) && a.kcal is .Some(_) && kcal is .None {
+            grams = a.grams
+            kcal = a.kcal
+        }
+    }
+    let .Some(i) = match_product(products, row.name, kcal, grams) else { return row.clone() }
+    let p = products[i]
+    // `Żelatyna + woda 175ml` is the product `Żelatyna`. Keep the rest beside the amount.
+    let extra = if std.text.lower(row.name).starts_with("${std.text.lower(p.name)} ") {
+        unwrap_parens(row.name[p.name.len()..row.name.len()].trim())
+    } else {
+        ""
+    }
+    let linked = Ingredient { name: p.name.clone(), product: p.id, per100: p.kcal, amounts: [] }
+    let cells: Vec<Option<Amount>> = []
+    for cell in row.amounts {
+        let .Some(a) = cell else {
+            cells.push(.None)
+            continue
+        }
+        let next = a.clone()
+        if !extra.is_empty() { next.measure = "${a.measure} $extra".trim() }
+        if a.kcal is .Some(written) {
+            next.kcal = .None
+            let gap = (linked.kcal_of(next) ?? -1000) - written
+            if gap > ROUNDING || gap < -ROUNDING { next.kcal = .Some(written) }
+        }
+        cells.push(.Some(next))
+    }
+    linked.amounts = cells
+    linked
+}
+
+/// The product an ingredient means: by name, by alias, or by a shared beginning (`Szynka`,
+/// `Szynka z kurczaka`) when the calories agree as well.
+pub fn match_product(products: Vec<Product>, name: str, kcal: Option<i64>, grams: Option<f64>) -> Option<u64> {
+    if find_product(products, name) is .Some(i) { return .Some(i) }
+    let low = std.text.lower(name)
+    for (from, to) in ALIASES {
+        if low == from { return find_product(products, to) }
+    }
+    let .Some(k) = kcal else { return .None }
+    let .Some(g) = grams else { return .None }
+    let best: Option<u64> = .None
+    let best_gap: f64 = 1.01
+    for i in 0..products.len() {
+        let .Some(per100) = products[i].kcal else { continue }
+        let other = std.text.lower(products[i].name)
+        // `Pomidorki` begins like `Pomidor`.
+        if !other.starts_with(low) && !low.starts_with(other) { continue }
+        let diff: f64 = per100.to_f64() * g / 100.0 - k.to_f64()
+        let gap: f64 = if diff < 0.0 { 0.0 - diff } else { diff }
+        if gap < best_gap {
+            best = .Some(i)
+            best_gap = gap
+        }
+    }
+    best
+}
+
+pub fn parse_recipe(src: str, category: str, name: str) -> Draft {
+    let r = Recipe { id: 0, name: name.clone(), category: category.clone(), notes: "", shopping_title: "", shopping: [], parts: [] }
+    let prices: Vec<Product> = []
+    let notes: Vec<str> = []
+    let heading = ""
+    let table: Vec<Vec<str>> = []
+    let lines = body_lines(compose(src))
+    lines.push("")
+    for line in lines {
+        let text = line.trim()
+        if text.starts_with("|") {
+            let cells = row_cells(text)
+            if !cells[0].starts_with("--") { table.push(cells) }
+            continue
+        }
+        if table.len() > 0 {
+            read_table(table, heading, mut r, mut prices, mut notes)
+            table = []
+            // A heading names the first table below it. The dish itself often follows its sauce.
+            heading = ""
+        }
+        if text.starts_with("#") {
+            heading = text.trim_matches("#").trim().trim_matches(":").trim()
+        } else if !text.is_empty() {
+            notes.push(line.trim_end())
+        }
+    }
+    r.notes = std.text.join(notes, "\n")
+    Draft { recipe: r, prices }
+}
+
+/// The trimmed cells of a `| a | b |` line.
+priv fn row_cells(text: str) -> Vec<str> {
+    let raw = text.split("|")
+    let end = if text.len() > 1 && text.ends_with("|") { raw.len() - 1 } else { raw.len() }
+    [cell.trim() for cell in raw.slice(1, end)]
+}
+
+priv fn read_table(table: Vec<Vec<str>>, heading: str, mut r: Recipe, mut prices: Vec<Product>, mut notes: Vec<str>) {
+    if heading.starts_with("Zakupy") {
+        r.shopping_title = heading.clone()
+        for row in table { r.shopping.push(Purchase { name: row[0].clone(), amount: if row.len() > 1 { row[1].clone() } else { "" } }) }
+        return
+    }
+    let first = table[0]
+    if heading.is_empty() && r.parts.len() == 0 && first.len() == 2 && first[1].starts_with("100g - ") {
+        for row in table {
+            let p = parse_products("| ${row[0]} | ${row[1]} |")
+            if p.len() == 1 && p[0].kcal is .Some(_) { prices.push(p[0].clone()) }
+            if is_summary(row[0]) { notes.push("* ${row[0]}: ${row[1]}") }
+        }
+        return
+    }
+    let part = Part { title: without_portions(heading), portions: portions_in(heading) ?? 1, variants: [], rows: [] }
+    let start: u64 = 0
+    if first[0].is_empty() {
+        start = 1
+        for v in 1..first.len() {
+            if portions_in(first[v]) is .Some(n) { part.portions = n }
+            part.variants.push(without_portions(first[v]))
+        }
+    } else {
+        if first.len() > 1 && first[1].is_empty() {
+            start = 1
+            part.title = first[0].clone()
+        }
+        for _ in 1..first.len() { part.variants.push("") }
+    }
+    let written: Option<i64> = .None
+    for row in table.slice(start, table.len()) {
+        if row.len() < 2 || row[0].is_empty() { continue }
+        let low = std.text.lower(row[0])
+        let figure = parse_amount(row[1])
+        if low == "suma" || low == "razem" {
+            written = figure.kcal
+            if portions_in(row[1]) is .Some(n) { part.portions = n }
+        } else if is_summary(low) {
+            if written is .Some(all) && figure.kcal is .Some(one) && one > 0 {
+                part.portions = per_portion(all, one)
+            }
+            // Keep what a bare calorie count doesn't say, such as the weight of a portion.
+            if low != "1 porcja" || row[1].contains("-") {
+                let about = if part.title.is_empty() { "" } else { "${part.title}: " }
+                notes.push("* $about${row[0]}: ${row[1]}")
+            }
+        } else {
+            let amounts: Vec<Option<Amount>> = []
+            for v in 0..part.variants.len() {
+                let cell = if v + 1 < row.len() { row[v + 1].clone() } else { "" }
+                amounts.push(if cell.is_empty() || cell.starts_with("0 :(") || cell == "0g" { .None } else { .Some(parse_amount(cell)) })
+            }
+            part.rows.push(Ingredient { name: row[0].clone(), product: 0, per100: .None, amounts })
+        }
+    }
+    if part.rows.len() == 0 { return }
+    // A sum several times smaller than its rows is the sum of one portion.
+    if part.portions == 1 && written is .Some(sum) && sum > 0 {
+        let times = part.total(0).to_f64() / sum.to_f64()
+        if times > 1.9 { part.portions = times.round().to_i64() }
+    }
+    r.parts.push(part)
+}
+
+priv fn is_summary(label: str) -> bool {
+    let low = std.text.lower(label)
+    low.starts_with("1 porcja") || low.starts_with("suma")
+}
+
+/// The number in `(4 porcje)`.
+priv fn portions_in(s: str) -> Option<i64> {
+    let .Some(end) = (try s.find(" porcj")).ok() else { return .None }
+    let .Some(open) = (try s.find("(")).ok() else { return .None }
+    if open > end { return .None }
+    let inside = s[open + 1..end].clone()
+    let words = inside.split(" ")
+    let n: Option<u64> = try std.num.parse_u64(words[words.len() - 1])
+    if n is .Some(x) && x > 0 { .Some(x.to_i64()) } else { .None }
+}
+
+priv fn without_portions(s: str) -> str {
+    if portions_in(s) is .None { return s.clone() }
+    let .Some(open) = (try s.find("(")).ok() else { return s.clone() }
+    s[0..open].trim()
+}
+
+/// Reads `62g (1 sztuka) - 192kcal` and the shorter forms of it. Text it can't read is kept as the
+/// measure.
+pub fn parse_amount(cell: str) -> Amount {
+    let out = Amount { grams: .None, measure: "", kcal: .None }
+    let rest = cell.trim()
+    let cut = rest.split("-")
+    let last = cut[cut.len() - 1].trim()
+    let before = if cut.len() > 1 { rest[0..rest.len() - cut[cut.len() - 1].len() - 1].trim() } else { "" }
+    if last.contains("kca") {
+        if number_before(last, "kca") is .Some(k) {
+            out.kcal = .Some(k.round().to_i64())
+            rest = before
+        }
+    } else if cut.len() > 1 && last.ends_with("g") && number_before(last, "g") is .Some(n) {
+        if leading_grams(before) is .Some(_) {
+            // `13g - 57g` means 57 kcal.
+            out.kcal = .Some(n.round().to_i64())
+            rest = before
+        } else if number_before("${before}g", "g") is .None {
+            // `3 łyżki - 30g`
+            out.grams = .Some(n)
+            out.measure = before
+            return out
+        }
+    }
+    if leading_grams(rest) is .Some(g) {
+        out.grams = .Some(g)
+        let at = (try rest.find("g")).ok() ?? 0
+        out.measure = unwrap_parens(rest[at + 1..rest.len()].trim())
+    } else if out.kcal is .Some(_) && number_before("${rest}g", "g") is .Some(g) {
+        // `50 - 175kcal`
+        out.grams = .Some(g)
+    } else {
+        out.measure = rest
+    }
+    out
+}
+
+/// The grams `s` starts with, as in `62,5g (pół paczki)`.
+priv fn leading_grams(s: str) -> Option<f64> { number_before(s, "g") }
+
+/// The number that makes up all of `s` up to `unit`. The decimal mark may be a comma.
+priv fn number_before(s: str, unit: str) -> Option<f64> {
+    let .Some(at) = (try s.find(unit)).ok() else { return .None }
+    let digits = s[0..at].trim().replace(",", ".")
+    if digits.is_empty() || digits.byte(0) < '0' || digits.byte(0) > '9' { return .None }
+    (try std.num.parse_f64(digits)).ok()
+}

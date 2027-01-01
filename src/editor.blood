@@ -1,0 +1,251 @@
+namespace vault
+
+/// The recipe editor: picks products, and shows calories and totals while typing.
+const EDITOR: str = """
+const form = document.getElementById("recipe");
+if (form) {
+  const recipe = JSON.parse(form.dataset.recipe);
+  const products = new Map(JSON.parse(form.dataset.products).map(p => [p.name.toLowerCase(), p]));
+  const fields = document.getElementById("fields");
+
+  // Builds an element. Text always goes in as text, never as HTML.
+  function el(tag, props = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(props)) k in node && k !== "list" ? node[k] = v : node.setAttribute(k, v);
+    node.append(...children);
+    return node;
+  }
+  const field = (label, input) => el("label", {}, label, input);
+  const text = (value, set, props = {}) => el("input", { value: value ?? "", autocomplete: "off", ...props, oninput: e => { set(e.target.value); update(); } });
+  const action = (label, run, props = {}) => el("button", { type: "button", className: "minor", ...props, onclick: () => { run(); draw(); } }, label);
+
+  // The product picker: one list, shown under whichever field is in use. It filters like the product
+  // list, by any part of the name and without accents. Browsers' own lists differ too much for this.
+  const choices = [...products.values()]
+    .map(p => ({ name: p.name, key: fold(p.name), kcal: p.kcal == null ? "pomijalny" : p.kcal + " kcal" }))
+    .sort((a, b) => collator.compare(a.name, b.name));
+  const list = el("div", { id: "picker", role: "listbox", "aria-label": "Products", hidden: true });
+  form.append(list);
+  let picking = null, active = -1;
+
+  function closeList() {
+    if (picking) {
+      picking.setAttribute("aria-expanded", "false");
+      picking.removeAttribute("aria-activedescendant");
+    }
+    picking = null;
+    list.hidden = true;
+  }
+  // Highlights option `i`, wrapping around at both ends, or none when `i` is null.
+  function mark(i) {
+    const options = list.querySelectorAll("[role=option]");
+    active = i != null && options.length ? (i + options.length) % options.length : -1;
+    options.forEach((o, n) => o.setAttribute("aria-selected", String(n === active)));
+    if (active < 0) return picking.removeAttribute("aria-activedescendant");
+    picking.setAttribute("aria-activedescendant", options[active].id);
+    options[active].scrollIntoView({ block: "nearest" });
+  }
+  function place() {
+    if (!picking) return;
+    const box = picking.getBoundingClientRect();
+    const below = innerHeight - box.bottom - 12, above = box.top - 12;
+    const up = below < 200 && above > below;
+    list.style.maxHeight = Math.min(320, up ? above : below) + "px";
+    list.style.left = Math.max(8, Math.min(box.left, innerWidth - list.offsetWidth - 8)) + "px";
+    list.style.top = (up ? box.top - list.offsetHeight - 4 : box.bottom + 4) + "px";
+  }
+  function openList(input, all) {
+    const query = all ? "" : fold(input.value).trim();
+    const words = query.split(/\\s+/).filter(Boolean);
+    const found = choices.filter(c => words.every(w => c.key.includes(w)));
+    // Names that begin with the text come first. The sort keeps the rest alphabetical.
+    found.sort((a, b) => b.key.startsWith(query) - a.key.startsWith(query));
+    picking = input;
+    list.replaceChildren(...found.map((c, i) => {
+      const option = el("div", { id: "option-" + i, role: "option" }, el("span", {}, c.name), el("small", {}, c.kcal));
+      option.onclick = () => choose(c.name);
+      return option;
+    }));
+    if (!found.length) list.append(el("p", {}, "No such product. You can keep this name and enter its kcal."));
+    list.hidden = false;
+    list.scrollTop = 0;
+    input.setAttribute("aria-expanded", "true");
+    mark(query ? 0 : null);
+    place();
+  }
+  function choose(name) {
+    const input = picking;
+    input.value = name;
+    input.dispatchEvent(new Event("input"));
+    closeList();
+    // On to the amount.
+    input.closest("tr, .item").querySelectorAll("input")[1]?.focus();
+  }
+  // Keeps the field focused while the list is clicked or scrolled.
+  list.onmousedown = e => e.preventDefault();
+  addEventListener("scroll", e => { if (e.target !== list) place(); }, true);
+  addEventListener("resize", place);
+
+  function picker(value, set, props) {
+    const input = text(value, set, { role: "combobox", "aria-autocomplete": "list", "aria-controls": "picker", "aria-expanded": "false", ...props });
+    input.addEventListener("input", e => { if (e.isTrusted) openList(input); });
+    input.addEventListener("focus", () => { if (!input.value) openList(input); });
+    input.addEventListener("click", () => { if (!picking) openList(input, true); });
+    input.addEventListener("blur", closeList);
+    input.addEventListener("keydown", e => {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        if (!picking) openList(input, true);
+        mark(e.key === "ArrowDown" ? active + 1 : Math.max(active, 0) - 1);
+      } else if (e.key === "Enter" && picking && active >= 0) {
+        list.querySelectorAll("[role=option]")[active].click();
+      } else if (e.key === "Escape" && picking) {
+        e.preventDefault();
+        closeList();
+      }
+    });
+    return input;
+  }
+
+  const DECIMAL = { inputMode: "decimal", pattern: "\\\\d+([.,]\\\\d+)?", title: "A number, such as 62,5" };
+  const WHOLE = { inputMode: "numeric", pattern: "\\\\d+", title: "A whole number" };
+
+  // Numbers stay text while they are being typed.
+  const blank = () => ({ grams: "", measure: "", kcal: "" });
+  for (const part of recipe.parts) {
+    part.portions = String(part.portions);
+    for (const row of part.rows) {
+      row.amounts = row.amounts.map(a => a
+        ? { grams: a.grams == null ? "" : String(a.grams).replace(".", ","), measure: a.measure, kcal: a.kcal == null ? "" : String(a.kcal) }
+        : blank());
+    }
+  }
+  const number = s => s.trim() === "" ? null : Number(s.replace(",", "."));
+  const isEmpty = a => !a.grams.trim() && !a.measure.trim() && !a.kcal.trim();
+  const productOf = row => products.get(row.name.trim().toLowerCase());
+  const newRow = part => ({ name: "", amounts: part.variants.map(blank) });
+
+  // The calories that follow from the product, or null.
+  function calculated(row, a) {
+    const product = productOf(row);
+    if (!product) return null;
+    if (product.kcal == null) return 0;
+    const grams = number(a.grams);
+    return grams == null || Number.isNaN(grams) ? null : Math.round(product.kcal * grams / 100);
+  }
+  const kcalOf = (row, a) => isEmpty(a) ? 0 : number(a.kcal) ?? calculated(row, a) ?? 0;
+
+  let updates = [];
+  const update = () => updates.forEach(f => f());
+
+  function amountCell(row, a, label) {
+    const kcal = text(a.kcal, v => a.kcal = v, { ...WHOLE, "aria-label": "kcal, " + label });
+    updates.push(() => kcal.placeholder = isEmpty(a) ? "kcal" : calculated(row, a) ?? "kcal?");
+    return el("td", {}, el("div", { className: "amount" },
+      text(a.grams, v => a.grams = v, { ...DECIMAL, placeholder: "g", "aria-label": "Grams, " + label }),
+      text(a.measure, v => a.measure = v, { placeholder: "np. 2 sztuki", "aria-label": "Measure, " + label }),
+      kcal));
+  }
+
+  function rowOf(part, row, i) {
+    const hint = el("small");
+    updates.push(() => {
+      const product = productOf(row);
+      const missing = !product && !row.amounts.some(a => a.kcal.trim());
+      hint.textContent = !row.name.trim() ? "" : product
+        ? (product.kcal == null ? "pomijalny" : product.kcal + " kcal / 100 g")
+        : missing ? "Not a product: enter its kcal" : "Not a product";
+      hint.classList.toggle("free", missing);
+    });
+    return el("tr", {},
+      el("td", {}, picker(row.name, v => row.name = v, { placeholder: "Type a product", "aria-label": "Ingredient " + (i + 1) }), hint),
+      ...row.amounts.map((a, v) => amountCell(row, a, part.variants[v] || "amount")),
+      el("td", {}, action("✕", () => part.rows.splice(i, 1), { "aria-label": "Remove ingredient " + (i + 1) })));
+  }
+
+  function partOf(part, n) {
+    const heads = part.variants.map((name, v) => el("th", {}, el("div", { className: "variant" },
+      text(name, x => part.variants[v] = x, { placeholder: "Variant description - e.g. 500kcal", "aria-label": "Variant description " + (v + 1) }),
+      ...(part.variants.length > 1 ? [action("✕", () => {
+        part.variants.splice(v, 1);
+        part.rows.forEach(r => r.amounts.splice(v, 1));
+      }, { "aria-label": "Remove variant " + (v + 1) })] : [])),
+      el("div", { className: "units", ariaHidden: "true" }, el("span", {}, "grams"), el("span", {}, "or in words"), el("span", {}, "kcal"))));
+    const totals = part.variants.map((_, v) => {
+      const cell = el("td");
+      updates.push(() => {
+        const sum = part.rows.reduce((s, r) => s + kcalOf(r, r.amounts[v]), 0);
+        const portions = Math.max(1, number(part.portions) || 1);
+        cell.textContent = Math.round(sum / portions) + " kcal" + (portions > 1 ? " (" + sum + " for all)" : "");
+      });
+      return cell;
+    });
+    return el("fieldset", {},
+      el("legend", {}, n === 0 ? "Ingredients" : "Table " + (n + 1)),
+      el("div", { className: "pair" },
+        field("Title, e.g. Sos (optional)", text(part.title, v => part.title = v)),
+        field("Portions it makes", text(part.portions, v => part.portions = v, { ...WHOLE, required: true }))),
+      el("div", { className: "scroll" }, el("table", {},
+        el("thead", {}, el("tr", {}, el("th", {}, "Ingredient"), ...heads, el("th"))),
+        el("tbody", {}, ...part.rows.map((r, i) => rowOf(part, r, i))),
+        el("tfoot", {}, el("tr", {}, el("th", {}, "1 portion"), ...totals, el("td"))))),
+      el("p", { className: "actions" },
+        action("Add ingredient", () => { part.rows.push(newRow(part)); focus = [n, part.rows.length - 1]; }),
+        action("Add variant", () => { part.variants.push(""); part.rows.forEach(r => r.amounts.push({ ...r.amounts.at(-1) })); }),
+        ...(recipe.parts.length > 1 ? [action("Remove this table", () => recipe.parts.splice(n, 1))] : [])));
+  }
+
+  let focus = null;
+  function draw() {
+    updates = [];
+    for (const part of recipe.parts) if (!part.rows.length) part.rows.push(newRow(part));
+    const notes = el("textarea", { value: recipe.notes, rows: 4, oninput: e => recipe.notes = e.target.value });
+    closeList();
+    fields.replaceChildren(
+      el("div", { className: "pair" },
+        field("Name", text(recipe.name, v => recipe.name = v, { required: true })),
+        field("Category", text(recipe.category, v => recipe.category = v, { required: true, list: "categories" }))),
+      field("Notes", notes),
+      ...recipe.parts.map(partOf),
+      el("p", { className: "actions" }, action("Add another table, e.g. for a sauce", () => recipe.parts.push({ title: "", portions: "1", variants: [""], rows: [] }))),
+      el("fieldset", {}, el("legend", {}, "Shopping list"),
+        field("Title", text(recipe.shopping_title, v => recipe.shopping_title = v)),
+        ...recipe.shopping.map((s, i) => el("div", { className: "item" },
+          picker(s.name, v => s.name = v, { placeholder: "Type a product", "aria-label": "Item " + (i + 1) }),
+          text(s.amount, v => s.amount = v, { placeholder: "np. 1 opakowanie", "aria-label": "Amount of item " + (i + 1) }),
+          action("✕", () => recipe.shopping.splice(i, 1), { "aria-label": "Remove item " + (i + 1) }))),
+        el("p", { className: "actions" },
+          action("Add item", () => recipe.shopping.push({ name: "", amount: "" })),
+          action("Add missing ingredients", () => {
+            const have = new Set(recipe.shopping.map(s => s.name.trim().toLowerCase()));
+            for (const row of recipe.parts.flatMap(p => p.rows)) {
+              const key = row.name.trim().toLowerCase();
+              if (productOf(row) && !have.has(key)) { have.add(key); recipe.shopping.push({ name: productOf(row).name, amount: "" }); }
+            }
+          }))));
+    update();
+    if (focus) {
+      fields.querySelectorAll("fieldset")[focus[0]].querySelectorAll("tbody tr")[focus[1]].querySelector("input").focus();
+      focus = null;
+    }
+  }
+
+  form.addEventListener("submit", () => {
+    form.elements.data.value = JSON.stringify({
+      ...recipe,
+      parts: recipe.parts.map(p => ({
+        title: p.title,
+        portions: number(p.portions),
+        variants: p.variants,
+        rows: p.rows.map(r => ({
+          name: r.name, product: 0, per100: null,
+          amounts: r.amounts.map(a => isEmpty(a) ? null : { grams: number(a.grams), measure: a.measure, kcal: number(a.kcal) }),
+        })),
+      })),
+    });
+  });
+  // Enter would save a half-finished recipe, so it only works on the Save button.
+  form.addEventListener("keydown", e => { if (e.key === "Enter" && e.target.tagName === "INPUT") e.preventDefault(); });
+  draw();
+}
+"""

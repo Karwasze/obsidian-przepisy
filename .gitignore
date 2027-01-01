@@ -1,0 +1,8 @@
+/build/
+# Holds the Digital Garden plugin's GitHub token
+.obsidian/
+# SQLite working files
+products.db-*
+# Copies made for a backup or an upload
+backup.db
+upload.db
